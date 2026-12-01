@@ -21,14 +21,14 @@ def get_batched_transpose_weight_sf_kernel_pto(block_size: int, num_vec_cores: i
     def load_scale_exponent(sf_ub, row, col, num_sf_cols):
         bits = T.reinterpret(sf_ub[row, col], T.uint32)
         bits = T.Select(col < num_sf_cols, bits, T.uint32(0))
-        return bits, bits >> T.uint32(23)
+        return bits, bits >> 23
 
     @T.macro
     def pack_sf_block(sf_ub, sf0_out_ub, sf1_out_ub, invalid_sf_bits_ub, num_sf_rows, num_sf_cols):
         with T.SimdVF(lanes=vec_size):
             for row in T.serial(num_sf_rows, num_sf_per_block):
                 for col in T.Parallel(num_sf_per_block):
-                    sf_ub[row, col] = T.float32(0)
+                    sf_ub[row, col] = 0.0
 
             invalid = T.alloc_reducer((1,), T.uint32, op='max')
             invalid_result = T.alloc_local((1,), T.uint32)
@@ -39,14 +39,14 @@ def get_batched_transpose_weight_sf_kernel_pto(block_size: int, num_vec_cores: i
                     low_bits, low = load_scale_exponent(sf_ub, row, col, num_sf_cols)
                     high_bits, high = load_scale_exponent(sf_ub, row + 1, col, num_sf_cols)
                     T.reducer_update(invalid[0], (low_bits | high_bits) & T.uint32(0x807FFFFF))
-                    sf1_out_ub[p, col] = T.cast(low | (high << T.uint32(8)), T.uint16, sat=False)
+                    sf1_out_ub[p, col] = T.cast(low | (high << 8), T.uint16, sat=False)
 
                 for j in T.unroll(pack_factor, explicit=True):
                     row = p * pack_factor + j
                     for pair in T.Parallel(num_pack_per_block):
                         _, low = load_scale_exponent(sf_ub, row, 2 * pair, num_sf_cols)
                         _, high = load_scale_exponent(sf_ub, row, 2 * pair + 1, num_sf_cols)
-                        sf0_out_ub[row, pair] = T.cast(low | (high << T.uint32(8)), T.uint16, sat=False)
+                        sf0_out_ub[row, pair] = T.cast(low | (high << 8), T.uint16, sat=False)
             T.finalize_reducer(invalid, invalid_result)
             invalid_sf_bits_ub[0] = invalid_result[0]
 
