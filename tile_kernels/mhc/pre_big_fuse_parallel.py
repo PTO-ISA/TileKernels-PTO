@@ -75,15 +75,15 @@ def mhc_pre_big_fuse_fwd_parallel(
         layer_input_ub = T.alloc_shared((tb, h_blk), T.bfloat16)
         T.annotate_buffer_versions(
             {
-                mul_flat_ub: num_stages,
-                mixes_flat_ub: num_stages,
-                sq_ub: num_stages,
-                pre_ub: num_stages,
-                post_ub: num_stages,
-                comb_in_ub: num_stages,
-                comb_out_ub: num_stages,
-                x_ub: num_stages,
-                layer_input_ub: num_stages,
+                mul_flat_ub: (num_stages, 'iteration'),
+                mixes_flat_ub: (num_stages, 'iteration'),
+                sq_ub: (num_stages, 'iteration'),
+                pre_ub: (num_stages, 'iteration'),
+                post_ub: (num_stages, 'iteration'),
+                comb_in_ub: (num_stages, 'iteration'),
+                comb_out_ub: (num_stages, 'iteration'),
+                x_ub: (num_stages, 'iteration'),
+                layer_input_ub: (num_stages, 'iteration'),
             }
         )
         # Zero-cost views over existing storage:
