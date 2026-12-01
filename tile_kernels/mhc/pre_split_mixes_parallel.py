@@ -141,10 +141,10 @@ def mhc_pre_split_mixes_fwd_simd_mhc4_parallel(
         sig_ub = T.alloc_shared((token_block_size, 8), T.float32)
         T.annotate_buffer_versions(
             {
-                input_mixes_ub: num_stages,
-                pre_layer_mix_ub: num_stages,
-                post_layer_mix_ub: num_stages,
-                comb_res_mix_ub: num_stages,
+                input_mixes_ub: (num_stages, 'iteration'),
+                pre_layer_mix_ub: (num_stages, 'iteration'),
+                post_layer_mix_ub: (num_stages, 'iteration'),
+                comb_res_mix_ub: (num_stages, 'iteration'),
             }
         )
         # Zero-cost views: compacted base scalars staged in the (free until
@@ -391,12 +391,12 @@ def mhc_pre_split_mixes_bwd_mhc4_parallel(
         prod_ub = T.alloc_shared((token_block_size, mhc_mult3), T.float32)
         T.annotate_buffer_versions(
             {
-                input_mixes_ub: num_stages,
-                input_mixes_grad_ub: num_stages,
-                pre_layer_mix_grad_ub: num_stages,
-                post_layer_mix_grad_ub: num_stages,
-                post_layer_mix_ub: num_stages,
-                comb_res_mix_grad_ub: num_stages,
+                input_mixes_ub: (num_stages, 'iteration'),
+                input_mixes_grad_ub: (num_stages, 'iteration'),
+                pre_layer_mix_grad_ub: (num_stages, 'iteration'),
+                post_layer_mix_grad_ub: (num_stages, 'iteration'),
+                post_layer_mix_ub: (num_stages, 'iteration'),
+                comb_res_mix_grad_ub: (num_stages, 'iteration'),
             }
         )
         base_compact = T.Tensor((mhc_mult3,), T.float32, data=base_grad_out_ub.data, scope='shared.dyn')
