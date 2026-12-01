@@ -33,11 +33,11 @@ def mhc_post_fwd_parallel(comb_res_mix, residual, post_layer_mix, x, out, h_blk,
         out_ub = T.alloc_shared((mhc, h_blk), T.bfloat16)
         T.annotate_buffer_versions(
             {
-                residual_ub: num_stages,
-                x_ub: num_stages,
-                comb_res_mix_ub: num_stages,
-                post_layer_mix_ub: num_stages,
-                out_ub: num_stages,
+                residual_ub: (num_stages, 'iteration'),
+                x_ub: (num_stages, 'iteration'),
+                comb_res_mix_ub: (num_stages, 'iteration'),
+                post_layer_mix_ub: (num_stages, 'iteration'),
+                out_ub: (num_stages, 'iteration'),
             }
         )
 
@@ -108,13 +108,13 @@ def mhc_post_bwd_parallel(d_o, comb_res_mix, residual, post_layer_mix, x, h_blk,
         comb_mix_acc = T.alloc_shared((mhc * mhc, _VEC), T.float32)
         T.annotate_buffer_versions(
             {
-                d_o_ub: num_stages,
-                x_ub: num_stages,
-                residual_ub: num_stages,
-                d_x_ub: num_stages,
-                d_residual_ub: num_stages,
-                comb_res_mix_ub: num_stages,
-                post_layer_mix_ub: num_stages,
+                d_o_ub: (num_stages, 'iteration'),
+                x_ub: (num_stages, 'iteration'),
+                residual_ub: (num_stages, 'iteration'),
+                d_x_ub: (num_stages, 'iteration'),
+                d_residual_ub: (num_stages, 'iteration'),
+                comb_res_mix_ub: (num_stages, 'iteration'),
+                post_layer_mix_ub: (num_stages, 'iteration'),
                 d_post_mix_ub: 1,
                 d_comb_mix_ub: 1,
                 post_mix_acc: 1,
