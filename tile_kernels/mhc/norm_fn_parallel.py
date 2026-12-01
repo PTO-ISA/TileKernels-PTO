@@ -33,9 +33,9 @@ def mhc_fn_normw_merge_fwd_parallel(
         out_fn_ub = T.alloc_shared((mhc_mult3, hidden_block), T.float32)
         T.annotate_buffer_versions(
             {
-                fn_ub: num_stages,
-                normw_ub: num_stages,
-                out_fn_ub: num_stages,
+                fn_ub: (num_stages, 'iteration'),
+                normw_ub: (num_stages, 'iteration'),
+                out_fn_ub: (num_stages, 'iteration'),
             }
         )
 
@@ -83,11 +83,11 @@ def mhc_fn_normw_merge_bwd_parallel(
         normw_grad_ub = T.alloc_shared((hidden_block,), T.float32)
         T.annotate_buffer_versions(
             {
-                fn_ub: num_stages,
-                normw_ub: num_stages,
-                out_fn_grad_ub: num_stages,
-                fn_grad_ub: num_stages,
-                normw_grad_ub: num_stages,
+                fn_ub: (num_stages, 'iteration'),
+                normw_ub: (num_stages, 'iteration'),
+                out_fn_grad_ub: (num_stages, 'iteration'),
+                fn_grad_ub: (num_stages, 'iteration'),
+                normw_grad_ub: (num_stages, 'iteration'),
             }
         )
 
@@ -167,8 +167,8 @@ def mhc_reduce_partials_and_rmsnorm_fwd_parallel(
         sq_out_ub = T.alloc_shared(64, T.float32)
         T.annotate_buffer_versions(
             {
-                mul_ub: num_stages,
-                sq_ub: num_stages,
+                mul_ub: (num_stages, 'iteration'),
+                sq_ub: (num_stages, 'iteration'),
                 acc_ub: 1,
                 sq_acc_ub: 1,
                 mul_out_ub: 1,
@@ -277,12 +277,12 @@ def mhc_reduce_partials_and_rmsnorm_bwd_parallel(
         sqrsum_grad_compact_ub = T.alloc_shared(64, T.float32)
         T.annotate_buffer_versions(
             {
-                out_grad_ub: num_stages,
-                out_mul_ub: num_stages,
-                out_mul_grad_ub: num_stages,
-                sqrsum_ub: num_stages,
-                sqrsum_grad_ub: num_stages,
-                sqrsum_grad_compact_ub: num_stages,
+                out_grad_ub: (num_stages, 'iteration'),
+                out_mul_ub: (num_stages, 'iteration'),
+                out_mul_grad_ub: (num_stages, 'iteration'),
+                sqrsum_ub: (num_stages, 'iteration'),
+                sqrsum_grad_ub: (num_stages, 'iteration'),
+                sqrsum_grad_compact_ub: (num_stages, 'iteration'),
             }
         )
         # Zero-cost views over existing UB storage for the SimdVF compute:
