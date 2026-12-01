@@ -39,7 +39,7 @@ def mhc_sinkhorn_fwd_parallel(
         rep_ub = T.alloc_shared((token_block_size, 16), T.float32)
         trans_ub = T.alloc_shared((token_block_size, 16), T.float32)
         T.annotate_buffer_versions(
-            {comb_in_ub: num_stages, comb_out_ub: num_stages, fold_ub: 1, rep_ub: 1, trans_ub: 1}
+            {comb_in_ub: (num_stages, 'iteration'), comb_out_ub: (num_stages, 'iteration'), fold_ub: 1, rep_ub: 1, trans_ub: 1}
         )
         mat_rows = T.Tensor((tb * mhc, mhc), T.float32, data=comb_out_ub.data, scope='shared.dyn')
         mat_flat = T.Tensor((tb * mhc2,), T.float32, data=comb_out_ub.data, scope='shared.dyn')
@@ -216,9 +216,9 @@ def mhc_sinkhorn_bwd_parallel(
         temp_ub = T.alloc_shared((token_block_size, 16), T.float32)
         T.annotate_buffer_versions(
             {
-                grad_ub: num_stages,
-                x_ub: num_stages,
-                out_ub: num_stages,
+                grad_ub: (num_stages, 'iteration'),
+                x_ub: (num_stages, 'iteration'),
+                out_ub: (num_stages, 'iteration'),
                 fold_ub: 1,
                 rep_ub: 1,
                 trans_ub: 1,
