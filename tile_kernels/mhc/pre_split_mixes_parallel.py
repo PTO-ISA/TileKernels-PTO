@@ -342,8 +342,10 @@ def mhc_pre_split_mixes_bwd_mhc4_parallel(
     reduces fold g into the 24 per-column base partials and g*inp (built in
     place in input_mixes_ub, whose values have no later reader) into the 24
     per-column scale partials, then a final conditional unit scales g by its
-    segment's mhc_scale.  Padding tokens of the ragged tail write zeros so
-    the accumulate reduces stay clean.  The per-core scalar partials are
+    segment's mhc_scale.  The ragged tail is prepared in a SimtVF block that
+    zeros the gradient inputs of the padding rows, so those rows yield g == 0
+    and the accumulate reduces stay clean without a token predicate in the
+    vector region.  The per-core scalar partials are
     summed from the 24-word accumulators in the trailing SimtVF block (the
     VMI port's segmented-mask vcadd finale).
     """
@@ -429,63 +431,82 @@ def mhc_pre_split_mixes_bwd_mhc4_parallel(
             T.copy(post_layer_mix_grad[t * token_block_size, 0], post_layer_mix_grad_ub)
             T.copy(post_layer_mix[t * token_block_size, 0], post_layer_mix_ub)
             T.copy(comb_res_mix_grad[t * token_block_size, 0], comb_res_mix_grad_ub)
-            # Bind the ragged-tail bound outside the region: the dynamic
-            # shape symbol itself is not in the region's defined-variable set.
+            # Ragged-tail row count for this block.  Blocks other than the
+            # last one get a value above token_block_size, which the
+            # predicates below treat the same as "every row is live".
             valid_tokens: T.int32 = num_tokens - t * token_block_size
 
+            with T.SimtVF(threads=256):
+                # The tail is handled here rather than in the SIMD region:
+                # zeroing the gradient inputs of the padding rows makes g
+                # vanish for those rows by construction, so the vector region
+                # needs no token predicate at all.  That keeps the dynamic
+                # shape symbol out of the converting region (the fwd kernel
+                # above reads num_tokens from a SimtVF block the same way).
+                for i1, j in T.Parallel(token_block_size, mhc_mult):
+                    if i1 >= valid_tokens:
+                        pre_layer_mix_grad_ub[i1, j] = T.float32(0.0)
+                for i1, j in T.Parallel(token_block_size, mhc_mult):
+                    if i1 >= valid_tokens:
+                        post_layer_mix_grad_ub[i1, j] = T.float32(0.0)
+                for i1, j in T.Parallel(token_block_size, mhc_mult2):
+                    if i1 >= valid_tokens:
+                        comb_res_mix_grad_ub[i1, j] = T.float32(0.0)
+                for i1, j in T.Parallel(token_block_size, mhc_mult3):
+                    if i1 >= valid_tokens:
+                        input_mixes_ub[i1, j] = T.float32(0.0)
             with T.SimdVF(lanes=64):
-                # Raw per-column gradient g; padding tokens write zero so the
-                # accumulate reduces see no stale lanes. 16-row sub-units keep
+                # Raw per-column gradient g, computed for every row of the
+                # block: the padding rows read the zeros written above, so
+                # they produce g == 0 and the accumulate reduces stay clean.
+                # 16-row sub-units keep
                 # the 24-column axis on the lanes (see the fwd note).
                 for tq in range(4):
                     for t1q, j in T.Parallel(tbs // 4, mhc_mult3):
-                        if tq * (tbs // 4) + t1q < valid_tokens:
-                            if j < mhc_mult:
-                                input_mixes_grad_ub[tq * (tbs // 4) + t1q, j] = (
-                                    pre_layer_mix_grad_ub[tq * (tbs // 4) + t1q, j]
-                                    * (
-                                        T.float32(1.0)
-                                        / (
-                                            T.exp(
-                                                T.float32(0.0)
-                                                - (
-                                                    input_mixes_ub[tq * (tbs // 4) + t1q, j] * scale_ub[0, 0]
-                                                    + base_compact[j]
-                                                )
+                        if j < mhc_mult:
+                            input_mixes_grad_ub[tq * (tbs // 4) + t1q, j] = (
+                                pre_layer_mix_grad_ub[tq * (tbs // 4) + t1q, j]
+                                * (
+                                    T.float32(1.0)
+                                    / (
+                                        T.exp(
+                                            T.float32(0.0)
+                                            - (
+                                                input_mixes_ub[tq * (tbs // 4) + t1q, j] * scale_ub[0, 0]
+                                                + base_compact[j]
                                             )
-                                            + T.float32(1.0)
                                         )
+                                        + T.float32(1.0)
                                     )
+                                )
+                                * (
+                                    T.float32(1.0)
+                                    - T.float32(1.0)
+                                    / (
+                                        T.exp(
+                                            T.float32(0.0)
+                                            - (
+                                                input_mixes_ub[tq * (tbs // 4) + t1q, j] * scale_ub[0, 0]
+                                                + base_compact[j]
+                                            )
+                                        )
+                                        + T.float32(1.0)
+                                    )
+                                )
+                            )
+                        else:
+                            if j < 2 * mhc_mult:
+                                input_mixes_grad_ub[tq * (tbs // 4) + t1q, j] = (
+                                    post_layer_mix_grad_ub[tq * (tbs // 4) + t1q, j - mhc_mult]
+                                    * post_layer_mix_ub[tq * (tbs // 4) + t1q, j - mhc_mult]
                                     * (
                                         T.float32(1.0)
-                                        - T.float32(1.0)
-                                        / (
-                                            T.exp(
-                                                T.float32(0.0)
-                                                - (
-                                                    input_mixes_ub[tq * (tbs // 4) + t1q, j] * scale_ub[0, 0]
-                                                    + base_compact[j]
-                                                )
-                                            )
-                                            + T.float32(1.0)
-                                        )
+                                        - post_layer_mix_ub[tq * (tbs // 4) + t1q, j - mhc_mult]
+                                        / T.float32(mhc_post_mult_value)
                                     )
                                 )
                             else:
-                                if j < 2 * mhc_mult:
-                                    input_mixes_grad_ub[tq * (tbs // 4) + t1q, j] = (
-                                        post_layer_mix_grad_ub[tq * (tbs // 4) + t1q, j - mhc_mult]
-                                        * post_layer_mix_ub[tq * (tbs // 4) + t1q, j - mhc_mult]
-                                        * (
-                                            T.float32(1.0)
-                                            - post_layer_mix_ub[tq * (tbs // 4) + t1q, j - mhc_mult]
-                                            / T.float32(mhc_post_mult_value)
-                                        )
-                                    )
-                                else:
-                                    input_mixes_grad_ub[tq * (tbs // 4) + t1q, j] = comb_res_mix_grad_ub[tq * (tbs // 4) + t1q, j - 2 * mhc_mult]
-                        else:
-                            input_mixes_grad_ub[tq * (tbs // 4) + t1q, j] = T.float32(0.0)
+                                input_mixes_grad_ub[tq * (tbs // 4) + t1q, j] = comb_res_mix_grad_ub[tq * (tbs // 4) + t1q, j - 2 * mhc_mult]
                 # base partials: fold g over tokens into the 24 columns.
                 T.reduce_sum(input_mixes_grad_ub, base_part, dim=0, clear=False)
                 # g * inp into the dedicated scratch, then fold into the
