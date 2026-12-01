@@ -23,7 +23,7 @@ def mhc_pre_apply_mix_fwd_parallel(x, mix, o, h_blk, num_vec_cores: int):
         x_ub = T.alloc_shared((mhc, h_blk), T.bfloat16)
         mix_ub = T.alloc_shared((T.ceildiv(mhc, 8) * 8,), T.float32)  # TODO remove manual padding
         o_ub = T.alloc_shared((h_blk,), T.bfloat16)
-        T.annotate_buffer_versions({x_ub: num_stages, mix_ub: num_stages, o_ub: num_stages})
+        T.annotate_buffer_versions({x_ub: (num_stages, 'iteration'), mix_ub: (num_stages, 'iteration'), o_ub: (num_stages, 'iteration')})
 
         for pid_n, pid_h in T.Persistent([num_tokens, num_hidden_tiles], num_vec_cores, core_id, group_size=1, num_stages=num_stages):
             T.copy(mix[pid_n, 0], mix_ub[0:mhc])
@@ -75,11 +75,11 @@ def mhc_pre_apply_mix_bwd_parallel(o_grad, x, mix, x_grad, h_blk, num_stages, nu
         mix_grad_ub = T.alloc_shared((T.ceildiv(mhc, 8) * 8,), T.float32)  # TODO remove manual padding
         T.annotate_buffer_versions(
             {
-                o_grad_ub: num_stages,
-                x_ub: num_stages,
-                x_grad_ub: num_stages,
-                mix_ub: num_stages,
-                mix_grad_ub: num_stages,
+                o_grad_ub: (num_stages, 'iteration'),
+                x_ub: (num_stages, 'iteration'),
+                x_grad_ub: (num_stages, 'iteration'),
+                mix_ub: (num_stages, 'iteration'),
+                mix_grad_ub: (num_stages, 'iteration'),
             }
         )
         # Per-mhc destination view for the final cross-lane reduction of the
