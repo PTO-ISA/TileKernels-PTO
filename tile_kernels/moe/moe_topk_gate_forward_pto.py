@@ -1,9 +1,8 @@
 import tilelang
 from tilelang.ascend import language as T
-from tilelang.ascend.language import vmi as V
 
 from tile_kernels.moe.sqrt_softplus import sqrt_softplus_forward_pto
-from tile_kernels.utils import align, ceil_div
+from tile_kernels.utils import align
 
 
 @tilelang.jit(
@@ -24,22 +23,16 @@ def get_moe_topk_gate_forward_kernel_pto(
     num_vec_cores: int,
 ):  # fmt: off
     num_stages = 2
-    vector_length = 64  # SIMD vector length (float32 lanes per vreg)
+    lanes = 128
     warp_size = 32
     large_prime_number = 23333  # Keep the same with the CUDA implementation
 
-    num_vregs = ceil_div(num_routed_experts, vector_length)
-    num_aligned_experts = num_vregs * vector_length
-    # No padding lanes when experts exactly fill the vregs
-    experts_aligned = num_routed_experts % vector_length == 0
+    num_aligned_experts = align(num_routed_experts, lanes)
 
     num_physical_topk = num_topk + num_shared_experts
     num_logical_experts = num_routed_experts + num_shared_experts
-    if num_aligned_experts <= 256:
-        block_m = 32
-    else:
-        block_m = 16
-    max_num_topk = min(warp_size, vector_length // 2)
+    block_m = 16
+    max_num_topk = min(warp_size, lanes // 2)
     assert num_topk <= max_num_topk, f'num_topk must be <= {max_num_topk}, got {num_topk}'
     assert num_physical_topk <= warp_size, f'num_physical_topk must be <= {warp_size}, got {num_physical_topk}'
 
@@ -78,9 +71,9 @@ def get_moe_topk_gate_forward_kernel_pto(
             unmapped_idx_ub = T.alloc_shared((block_m, align(num_topk * 2, 8)), T.int32)
             out_idx_ub = T.alloc_shared((block_m, align(num_physical_topk * 2, 8)), T.int32)
             out_weight_ub = T.alloc_shared((block_m, align(num_physical_topk, 8)), T.float32)
-            count_ub = T.alloc_shared((align(num_logical_experts, vector_length),), T.int32)
+            count_ub = T.alloc_shared((align(num_logical_experts, lanes),), T.int32)
             map_ub = T.alloc_shared((num_logical_experts, num_duplicate_experts), T.int32)
-            invalid_logits_ub = T.alloc_shared((vector_length,), T.int32)
+            invalid_logits_ub = T.alloc_shared((lanes,), T.int32)
             topk_idx_view = T.view(topk_idx, (num_tokens, num_physical_topk * 2), T.int32)
             unmapped_idx_view = T.view(unmapped_topk_idx, (num_tokens, num_topk * 2), T.int32, (unmapped_topk_idx_stride * 2, 1))
             versions = {scores_w_bias_ub: (num_stages, 'iteration'), scores_wo_bias_ub: (num_stages, 'iteration'),
@@ -103,29 +96,25 @@ def get_moe_topk_gate_forward_kernel_pto(
                 T.copy(logical_count, count_ub[:num_logical_experts])
                 T.copy(to_physical_map, map_ub)
                 if force_random_exists:
-                    # needs a row-level sum; T.reduce_sum on shared buffers is not
-                    # lowered yet, so this stays a VMI reduction
-                    with T.SimdVF():
-                        full = V.create_mask(vector_length, size=vector_length)
-                        zeros = V.vbrc(T.int32(0), size=vector_length)
-                        total = V.alloc_var(T.int32, size=vector_length)
-                        total = zeros
-                        for j in T.unroll(ceil_div(num_logical_experts, vector_length), explicit=True):
-                            valid = V.vcmps(V.vci(j * vector_length, size=vector_length), T.int32(num_logical_experts), full, 'lt')
-                            total = V.vadd(total, V.vsel(valid, V.vload(count_ub[j * vector_length], size=vector_length), zeros))
-                        V.vstore(V.vcadd(total, full), invalid_logits_ub[0], stride=1, group=1)
+                    with T.SimdVF(lanes=lanes):
+                        count_reducer = T.alloc_reducer((1,), T.int32, op='sum')
+                        count_frag = T.alloc_local((1,), T.int32)
+                        T.reducer_init(count_reducer)
+                        for j in T.Parallel(align(num_logical_experts, lanes)):
+                            T.reducer_update(count_reducer[0],
+                                             T.Select(j < num_logical_experts, count_ub[j], 0))
+                        T.finalize_reducer(count_reducer, count_frag)
+                        invalid_logits_ub[0] = count_frag[0]
                     num_physical_experts = invalid_logits_ub[0]
             if bias_exists:
                 T.copy(bias, bias_ub[0, :num_routed_experts])
             elif image_token_mask_exists:
-                with T.SimdVF(lanes=128):
-                    for j in T.Parallel(num_aligned_experts):
-                        bias_ub[0, j] = 0.0
+                with T.SimdVF(lanes=lanes):
+                    T.fill(bias_ub[0, :num_aligned_experts], 0.0)
             if image_token_mask_exists:
                 T.copy(image_bias, bias_ub[1, :num_routed_experts])
-            with T.SimdVF(lanes=128):
-                for j in T.Parallel(vector_length):
-                    invalid_logits_ub[j] = 0
+            with T.SimdVF(lanes=lanes):
+                T.fill(invalid_logits_ub, 0)
             num_rows = T.min(block_m, T.max(1, T.ceildiv(num_tokens, num_vec_cores)))
             for tile_id in T.Persistent([T.ceildiv(num_tokens, num_rows)], num_vec_cores, core_id,
                                         num_stages=num_stages, annotations={'multi_buffer_eligible': outputs}):
@@ -140,7 +129,7 @@ def get_moe_topk_gate_forward_kernel_pto(
                     T.copy(unmapped_idx_view[row_start:row_start + num_rows, :], unmapped_idx_ub[:num_rows, :num_topk * 2])
                 if image_token_mask_exists:
                     T.copy(image_token_mask[row_start:row_start + num_rows], image_token_mask_ub[:num_rows])
-                with T.SimdVF(lanes=128):
+                with T.SimdVF(lanes=lanes):
                     for row, col in T.Parallel(block_m, num_aligned_experts):
                         valid = col < num_routed_experts
                         if mask_exists and force_random_exists:
@@ -153,11 +142,8 @@ def get_moe_topk_gate_forward_kernel_pto(
                             active = True
                         logit = scores_w_bias_ub[row, col]
                         if mask_exists or force_random_exists:
-                            # Inactive rows must leave a zero score behind.  sqrt(softplus(-inf))
-                            # is exactly 0 on both branches, so masking the input is enough.
                             logit = T.Select(active, logit, -float("inf"))
                         score = sqrt_softplus_forward_pto(logit)
-                        # Bias affects expert selection only; normalization uses the original scores.
                         scores_wo_bias_ub[row, col] = score
                         if image_token_mask_exists:
                             score = score + T.Select(image_token_mask_ub[row], bias_ub[1, col], bias_ub[0, col])
@@ -262,12 +248,14 @@ def get_moe_topk_gate_forward_kernel_pto(
                     T.copy(unmapped_idx_ub[:num_rows, :num_topk * 2], unmapped_idx_view[row_start:row_start + num_rows, :])
                 if scores_exists:
                     T.copy(scores_wo_bias_ub[:num_rows, :num_routed_experts], scores[row_start:row_start + num_rows, :])
-            with T.SimdVF():
-                full = V.create_mask(vector_length, size=vector_length)
-                V.vstore(
-                    V.vcmax(V.vload(invalid_logits_ub[0], size=vector_length), full),
-                    invalid_logits_ub[0], stride=1, group=1,
-                )
+            with T.SimdVF(lanes=lanes):
+                flag_reducer = T.alloc_reducer((1,), T.int32, op='max')
+                flag_frag = T.alloc_local((1,), T.int32)
+                T.reducer_init(flag_reducer)
+                for j in T.Parallel(lanes):
+                    T.reducer_update(flag_reducer[0], invalid_logits_ub[j])
+                T.finalize_reducer(flag_reducer, flag_frag)
+                invalid_logits_ub[0] = flag_frag[0]
             T.device_assert(invalid_logits_ub[0] == 0, msg='moe_topk_gate_forward input contains nan or inf or kernel has internal error!')
     # fmt: on
 
