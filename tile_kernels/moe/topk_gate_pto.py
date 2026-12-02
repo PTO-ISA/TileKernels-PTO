@@ -22,9 +22,17 @@ def get_topk_gate_kernel_pto(num_experts: int, num_topk: int, num_vec_cores: int
     num_aligned_topk = align(num_topk * 2, vector_length)
 
     # One tile of `block_m` rows; the buffers are `num_stages`-versioned.
+    # A core owns at most this many rows at the smallest benchmark batch, and a
+    # taller tile would spend the same vector work on padded rows.
+    rows_per_core = ceil_div(512, num_vec_cores)
     max_ub_size = get_max_ub_per_vector_core(use_simt=False)
+    ub_budget = max_ub_size * 4 // 5
     per_row_bytes = 4 * (2 * num_aligned_experts + num_aligned_topk) + 8
-    block_m = max(1, min(64, max_ub_size * 4 // 5 // num_stages // per_row_bytes))
+    # Keep six versions when they hold a full tile; drop stages only when they
+    # cannot (E=1025/k=32 needs 2 to fit the same rows).
+    while num_stages > 1 and ub_budget // num_stages // per_row_bytes < rows_per_core:
+        num_stages -= 1
+    block_m = max(1, min(64, rows_per_core, ub_budget // num_stages // per_row_bytes))
 
     num_tokens = T.dynamic('num_tokens')
 
