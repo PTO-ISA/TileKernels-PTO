@@ -202,13 +202,13 @@ def get_per_block_cast_kernel_pto(
             inv_ub = T.alloc_shared((num_chunks * sf_chunk_stride,), T.float32)
 
             versions = {
-                x_ub: (num_stages, 'iteration'),
-                sf_ub: (num_stages, 'iteration'),
+                x_ub: num_stages,
+                sf_ub: num_stages,
                 amax_ub: 1,
                 inv_ub: 1,
             }
             if not sf_only:
-                versions[out_ub] = (num_stages, 'iteration')
+                versions[out_ub] = num_stages
             T.annotate_buffer_versions(versions)
 
             for pid_x, pid_y in T.Persistent(

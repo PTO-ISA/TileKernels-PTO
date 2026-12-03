@@ -76,19 +76,19 @@ def get_moe_topk_gate_forward_kernel_pto(
             invalid_logits_ub = T.alloc_shared((lanes,), T.int32)
             topk_idx_view = T.view(topk_idx, (num_tokens, num_physical_topk * 2), T.int32)
             unmapped_idx_view = T.view(unmapped_topk_idx, (num_tokens, num_topk * 2), T.int32, (unmapped_topk_idx_stride * 2, 1))
-            versions = {scores_w_bias_ub: (num_stages, 'iteration'), scores_wo_bias_ub: (num_stages, 'iteration'),
+            versions = {scores_w_bias_ub: num_stages, scores_wo_bias_ub: num_stages,
                         out_idx_ub: num_stages, out_weight_ub: num_stages, invalid_logits_ub: 1}
             outputs = [scores_wo_bias_ub, out_idx_ub, out_weight_ub]
             if mask_exists:
-                versions[mask_ub] = (num_stages, 'iteration')
+                versions[mask_ub] = num_stages
             if force_random_exists:
-                versions[force_random_ub] = (num_stages, 'iteration')
+                versions[force_random_ub] = num_stages
             if fix_routing_mask_exists:
-                versions[fix_routing_mask_ub] = (num_stages, 'iteration')
+                versions[fix_routing_mask_ub] = num_stages
             if image_token_mask_exists:
-                versions[image_token_mask_ub] = (num_stages, 'iteration')
+                versions[image_token_mask_ub] = num_stages
             if unmapped_topk_idx_exists:
-                versions[unmapped_idx_ub] = (num_stages, 'iteration')
+                versions[unmapped_idx_ub] = num_stages
                 outputs.append(unmapped_idx_ub)
             T.annotate_buffer_versions(versions)
             num_physical_experts = T.alloc_var(T.int32, init=num_logical_experts)
