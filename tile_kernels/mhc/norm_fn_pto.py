@@ -99,12 +99,11 @@ def mhc_fn_normw_merge_bwd_pto(
             T.copy(normw_grad[hidden_offset : hidden_offset + hidden_block], normw_grad_ub)
 
             with T.SimdVF(lanes=128):
-                # Three full-bandwidth units, no accumulation shell:
-                # 1) turn fn_ub into the grad*fn product matrix in place (fn is
-                #    not read again afterwards),
-                # 2) fold the product rows into normw_grad (dim=0 reduce in
-                #    row-major order — the same per-row vadd chain as VMI),
-                # 3) elementwise fn_grad update.
+                # fn_ub is dead once the product is formed, so the grad*fn pass
+                # writes it in place; only the fn_grad update still needs the
+                # original. clear=False folds normw_grad in after the row sum
+                # (GM + sum), not per row, so the result differs from the VMI
+                # kernel's ((GM + p0) + p1) + ... order in the last ULP.
                 for row, col in T.Parallel(mhc_mult3, hidden_block):
                     fn_ub[row, col] = out_fn_grad_ub[row, col] * fn_ub[row, col]
                 T.reduce_sum(fn_ub, normw_grad_ub, dim=0, clear=False)
@@ -176,16 +175,14 @@ def mhc_reduce_partials_and_rmsnorm_fwd_pto(
                 sq_out_ub: 1,
             }
         )
-        # Flat views over the DMA endpoints: mul_ub/mul_out_ub must keep their
-        # DMA region shape, because the out-of-bounds tail clamp the copy gets
-        # from the GM region disappears once the UB destination is flattened
-        # (it then runs past the last token block). The SimdVF compute addresses
-        # them through these aliases instead. acc_ub is only touched by the
-        # vector unit and is allocated flat directly.
+        # Views over the DMA endpoints: mul_ub / mul_out_ub keep the shape their
+        # copies need, because the copy's out-of-bounds tail clamp comes from the
+        # GM region and is lost once the UB side is flattened (the tail block then
+        # runs past the last token). acc_ub is only touched by the vector unit, so
+        # it is allocated in the flat shape directly.
         mul_flat = T.Tensor((split_chunk, token_elems), T.float32, data=mul_ub.data, scope='shared.dyn')
         mul_out_flat = T.Tensor((token_elems,), T.float32, data=mul_out_ub.data, scope='shared.dyn')
-        # Logical views for the sqrsum accumulation: the 16 live token columns
-        # of the 64-padded sq rows, and the matching accumulator prefix.
+        # Only the first token_block columns of the 64-padded sq rows are live.
         sq_chunk_view = T.StridedTensor(
             (split_chunk, token_block), (sq_pad64, 1), T.float32, data=sq_ub.data, scope='shared.dyn'
         )
@@ -193,10 +190,8 @@ def mhc_reduce_partials_and_rmsnorm_fwd_pto(
 
         for block_id in T.Persistent([n_token_blocks], num_vec_cores, core_id, group_size=1, num_stages=num_stages):
             token_base = block_id * token_block
-            # Ragged tail blocks are handled by the same vectorized path:
-            # T.copy clamps out-of-bound GM reads/writes and the padded
-            # tokens' stale UB lanes never reach GM, so no separate scalar
-            # tail path is needed.
+            # Ragged tails need no scalar path: T.copy clamps the out-of-bound GM
+            # accesses and the stale lanes of the padded tokens never reach GM.
             with T.SimdVF(lanes=64):
                 T.clear(acc_ub)
                 T.clear(sq_acc_ub)
@@ -213,18 +208,14 @@ def mhc_reduce_partials_and_rmsnorm_fwd_pto(
                 )
 
                 with T.SimdVF(lanes=64):
-                    # Accumulate this chunk's partials into the running sums:
-                    # a dim=0 (elementwise, split-major order) reduce merged
-                    # into the existing accumulator matches the VMI per-split
-                    # vadd chain bitwise without a read-modify-write shell.
+                    # dim=0 accumulates lane-wise in split order - the same vadd
+                    # chain the VMI kernel issues, so the sums stay bitwise equal.
                     T.reduce_sum(mul_flat, acc_ub, dim=0, clear=False)
                     T.reduce_sum(sq_chunk_view, sq_acc_view, dim=0, clear=False)
 
             with T.SimdVF(lanes=64):
                 for lane in T.Parallel(64):
                     sq_out_ub[lane] = sq_acc_ub[lane]
-                # Per-token rsqrt scale: its own token_block words, so the
-                # mul_out write-out below needs no staging trick.
                 for token_idx in T.Parallel(token_block):
                     rms_ub[token_idx] = 1.0 / T.sqrt(
                         sq_acc_ub[token_idx] * (1.0 / rms_group_size) + rms_eps
@@ -274,10 +265,8 @@ def mhc_reduce_partials_and_rmsnorm_bwd_pto(
         out_mul_ub = T.alloc_shared((token_block, mhc_mult3_pad32), T.float32)
         out_mul_grad_ub = T.alloc_shared((token_block, mhc_mult3_pad32), T.float32)
         sqrsum_ub = T.alloc_shared(token_block, T.float32)
-        # Per-token rms staging and the one-word-per-token sqrsum_grad result.
-        # Both are exactly token_block words: the reduce destination must be
-        # 1-D and the copy-out reads one word per token, so the VMI-era
-        # (token_block, 8) / (64,) shapes only added padding here.
+        # One word per token each: the reduce destination has to be 1-D and the
+        # copy-out reads one word per token.
         rms_ub = T.alloc_shared((token_block,), T.float32)
         sqrsum_grad_compact_ub = T.alloc_shared((token_block,), T.float32)
         T.annotate_buffer_versions(
@@ -290,15 +279,14 @@ def mhc_reduce_partials_and_rmsnorm_bwd_pto(
                 sqrsum_grad_compact_ub: num_stages,
             }
         )
-        # Zero-cost view over the existing UB storage: grad_mul_view exposes the
-        # logical token x mhc_mult3 block of the 32-padded out_mul_grad rows.
+        # The 24 live columns of the 32-padded rows.
         grad_mul_view = T.StridedTensor(
             (token_block, mhc_mult3), (mhc_mult3_pad32, 1), T.float32, data=out_mul_grad_ub.data, scope='shared.dyn'
         )
-        # Full-pitch flat views (16 x 32 = 512 contiguous words) let the
-        # product pass run full 64-lane rows; the padded columns compute
-        # garbage that is never reduced (the reduce view selects the 24 live
-        # columns) and never copied out.
+        # Full-pitch flat views (16 x 32 = 512 words) let the product pass run full
+        # 64-lane rows. The padded columns are read but never reduced (the strided
+        # view selects 24 columns) and never copied out, so nothing may depend on
+        # their contents.
         pad_elems = token_block * mhc_mult3_pad32
         out_grad_flat = T.Tensor((pad_elems,), T.float32, data=out_grad_ub.data, scope='shared.dyn')
         out_mul_flat = T.Tensor((pad_elems,), T.float32, data=out_mul_ub.data, scope='shared.dyn')
@@ -312,10 +300,9 @@ def mhc_reduce_partials_and_rmsnorm_bwd_pto(
                 T.copy(sqrsum[token_base : token_base + token_block, 0], sqrsum_ub[:token_block])
 
                 with T.SimdVF(lanes=64):
-                    # Stage grad*out_mul in the out_mul_grad rows (full-pitch
-                    # flat pass, full lanes), reduce each token row to its
-                    # rms_grad sum, then overwrite the rows with the real
-                    # out_mul_grad payload.
+                    # grad*out_mul over the padded rows (full pitch, full lanes),
+                    # one row sum per token, then the rows are overwritten with the
+                    # real out_mul_grad payload.
                     for elem in T.Parallel(token_block * mhc_mult3_pad32):
                         grad_mul_flat[elem] = out_grad_flat[elem] * out_mul_flat[elem]
                     T.reduce_sum(grad_mul_view, sqrsum_grad_compact_ub, dim=1)
@@ -325,9 +312,8 @@ def mhc_reduce_partials_and_rmsnorm_bwd_pto(
                         )
                     for token_idx, elem in T.Parallel(token_block, mhc_mult3):
                         grad_mul_view[token_idx, elem] = out_grad_ub[token_idx, elem] * rms_ub[token_idx]
-                    # Match the fwd rsqrt chain bitwise: sqrsum_grad =
-                    # (rms_grad * rms) / (sqrsum + eps*K) * -0.5. rms is the
-                    # value already staged above, so no second rsqrt chain.
+                    # sqrsum_grad = (row_sum * rms) / (sqrsum + eps*K) * -0.5,
+                    # reusing the staged rms instead of a second rsqrt chain.
                     for token_idx in T.Parallel(token_block):
                         sqrsum_grad_compact_ub[token_idx] = (
                             sqrsum_grad_compact_ub[token_idx]
@@ -345,8 +331,7 @@ def mhc_reduce_partials_and_rmsnorm_bwd_pto(
                         with T.SimtVF(threads=32):
                             sqrsum_frag = T.alloc_fragment(1, T.float32)
                             sqrsum_frag[0] = sqrsum[pid, 0]
-                            # Match the vectorized main path's
-                            # 1/sqrt(sq * (1/group) + eps) chain bitwise.
+                            # Same 1/sqrt(sq * (1/K) + eps) chain as the vector path.
                             inv_rms_group_size = 1.0 / rms_group_size
                             rms = 1.0 / T.sqrt(sqrsum_frag[0] * inv_rms_group_size + rms_eps)
 
