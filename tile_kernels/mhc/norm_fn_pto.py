@@ -7,7 +7,7 @@ _COMPACT_REDUCE_MHC_MULT3 = 24
 
 
 @tilelang.jit(target='pto')
-def mhc_fn_normw_merge_fwd_parallel(
+def mhc_fn_normw_merge_fwd_pto(
     fn,
     normw,
     out_fn,
@@ -51,7 +51,7 @@ def mhc_fn_normw_merge_fwd_parallel(
 
 
 @tilelang.jit(target='pto')
-def mhc_fn_normw_merge_bwd_parallel(
+def mhc_fn_normw_merge_bwd_pto(
     fn,
     normw,
     out_fn_grad,
@@ -123,7 +123,7 @@ def _compact_reduce_split_chunk(n_splits: int) -> int:
 
 
 @tilelang.jit(target='pto')
-def mhc_reduce_partials_and_rmsnorm_fwd_parallel(
+def mhc_reduce_partials_and_rmsnorm_fwd_pto(
     out_mul_splitted,
     sqrsum_splitted,
     out_mul,
@@ -242,7 +242,7 @@ def mhc_reduce_partials_and_rmsnorm_fwd_parallel(
 
 
 @tilelang.jit(target='pto')
-def mhc_reduce_partials_and_rmsnorm_bwd_parallel(
+def mhc_reduce_partials_and_rmsnorm_bwd_pto(
     out_grad,
     out_mul,
     sqrsum,
