@@ -1,38 +1,20 @@
 import tilelang
 from tilelang.ascend import language as T
 
-from tile_kernels.config import get_max_ub_per_vector_core
 from tile_kernels.utils import align, ceil_div
 
 
 @tilelang.jit(target='pto')
 def get_topk_gate_kernel_pto(num_experts: int, num_topk: int, num_vec_cores: int):
     num_stages = 6
-    vector_length = 64  # SIMD vector length (float32 lanes per vreg)
+    vector_length = 64
 
-    # Adaptive: use only as many vregs as needed when num_experts <= 256.
     max_vregs_per_group = 6
     num_vregs_per_group = ceil_div(min(num_experts, max_vregs_per_group * vector_length), vector_length)
     experts_per_group = num_vregs_per_group * vector_length
     num_groups = ceil_div(num_experts, experts_per_group)
     num_aligned_experts = num_groups * experts_per_group
-
-    # Round up to a multiple of vector_length for UB alignment of the index output.
-    # The index is written as int32 (low + high), so a row holds `2 * num_topk`.
     num_aligned_topk = align(num_topk * 2, vector_length)
-
-    # One tile of `block_m` rows; the buffers are `num_stages`-versioned.
-    # A core owns at most this many rows at the smallest benchmark batch, and a
-    # taller tile would spend the same vector work on padded rows.
-    rows_per_core = ceil_div(512, num_vec_cores)
-    max_ub_size = get_max_ub_per_vector_core(use_simt=False)
-    ub_budget = max_ub_size * 4 // 5
-    per_row_bytes = 4 * (2 * num_aligned_experts + num_aligned_topk) + 8
-    # Keep six versions when they hold a full tile; drop stages only when they
-    # cannot (E=1025/k=32 needs 2 to fit the same rows).
-    while num_stages > 1 and ub_budget // num_stages // per_row_bytes < rows_per_core:
-        num_stages -= 1
-    block_m = max(1, min(64, rows_per_core, ub_budget // num_stages // per_row_bytes))
 
     num_tokens = T.dynamic('num_tokens')
 
@@ -42,78 +24,71 @@ def get_topk_gate_kernel_pto(num_experts: int, num_topk: int, num_vec_cores: int
         topk_idx: T.Tensor[(num_tokens, num_topk), T.int64],
     ):
         with T.Kernel(num_vec_cores) as core_id:
-            scores_ub = T.alloc_shared((block_m, num_aligned_experts), T.float32)
-            index_ub = T.alloc_shared((block_m, num_aligned_experts), T.int32)
-            out_ub = T.alloc_shared((block_m, num_aligned_topk), T.int32)
-            invalid_logits_ub = T.alloc_shared((num_aligned_experts,), T.int32)
-            max_ub = T.alloc_shared((block_m,), T.float32)
-            winner_ub = T.alloc_shared((block_m,), T.int32)
-            num_rows_ub = T.alloc_shared((1,), T.int32)
-            invalid_one_ub = T.alloc_shared((1,), T.int32)
+            scores_ub = T.alloc_shared((num_aligned_experts,), T.float32)
+            out_ub = T.alloc_shared((num_aligned_topk,), T.int32)
+            nonfinite_ub = T.alloc_shared((num_aligned_experts,), T.int32)
+            invalid_row_ub = T.alloc_shared((1,), T.int32)
+            invalid_all_ub = T.alloc_shared((1,), T.int32)
             topk_idx_view = T.view(topk_idx, (num_tokens, num_topk * 2), T.int32)
-            # Keyed by iteration: a plain version count makes the index a runtime
-            # counter, which the verifier cannot classify.
             T.annotate_buffer_versions({
                 scores_ub: (num_stages, 'iteration'),
-                index_ub: (num_stages, 'iteration'),
                 out_ub: (num_stages, 'iteration'),
-                invalid_logits_ub: (num_stages, 'iteration'),
-                num_rows_ub: (num_stages, 'iteration'),
-                invalid_one_ub: (num_stages, 'iteration'),
+                invalid_all_ub: 1,
+                invalid_row_ub: 1,
             })
 
-            num_rows = T.min(block_m, T.max(1, T.ceildiv(num_tokens, num_vec_cores)))
-            for w in T.Persistent(
-                [T.ceildiv(num_tokens, num_rows)],
-                num_vec_cores,
-                core_id,
+            invalid_all_ub[0] = 0
+
+            for w in T.Pipelined(
+                T.ceildiv(num_tokens, num_vec_cores),
                 num_stages=num_stages,
+                annotations={'multi_buffer_eligible': [scores_ub, out_ub]},
             ):
-                row_start = w * num_rows
-                rows_here = T.min(num_rows, num_tokens - row_start)
-                num_rows_ub[0] = rows_here
-                T.copy(scores[row_start : row_start + rows_here, :], scores_ub[:rows_here, :num_experts])
+                row = w * num_vec_cores + core_id
+                if row < num_tokens:
+                    T.copy(scores[row, :], scores_ub[:num_experts])
+                    with T.SimdVF(lanes=vector_length):
+                        max_score_ub = T.alloc_local((1,), T.float32)
+                        winner_ub = T.alloc_local((1,), T.int32)
+                        max_red = T.alloc_reducer((1,), T.float32, op='max')
+                        idx_red = T.alloc_reducer((1,), T.int32, op='min')
+                        for j in T.Parallel(num_aligned_experts):
+                            s = scores_ub[j]
+                            in_bound = T.Select(j < num_experts, 1, 0)
+                            nonfinite_ub[j] = in_bound * T.Select(T.abs(s) < float('inf'), 0, 1)
+                            scores_ub[j] = T.Select(j < num_experts, s, float('-inf'))
+                        T.reduce_max(nonfinite_ub, invalid_row_ub, dim=0)
+                        # Region-level scalar arithmetic is rejected once a
+                        # reducer epoch exists, so fold the flag in a 1-lane
+                        # unit instead.
+                        for _ in T.Parallel(1):
+                            invalid_all_ub[0] = T.max(invalid_all_ub[0], invalid_row_ub[0])
 
-                with T.SimdVF(lanes=vector_length):
-                    # Padding lanes score -inf; `(s - s) != 0` folds to a constant
-                    # on the host, so test finiteness with a hardware compare.
-                    for r, i in T.Parallel(block_m, num_aligned_experts):
-                        s = scores_ub[r, i]
-                        in_bound = T.Select(
-                            (i < num_experts) and (r < num_rows_ub[0]),
-                            T.int32(1),
-                            T.int32(0),
-                        )
-                        nonfinite = T.Select(
-                            T.abs(s) < T.infinity(T.float32), T.int32(0), T.int32(1)
-                        )
-                        index_ub[r, i] = in_bound * nonfinite
-                        if not (i < num_experts):
-                            scores_ub[r, i] = -T.infinity(T.float32)
-                    T.reduce_max(index_ub, invalid_logits_ub, dim=0)
-                    T.reduce_max(invalid_logits_ub, invalid_one_ub, dim=0)
-                T.device_assert(invalid_one_ub[0] == 0, msg='topk_gate input contains nan or inf!')
+                        for k in T.serial(num_topk):
+                            # max over the row: vreg partial + one cross-lane fold
+                            T.reducer_init(max_red)
+                            for j in T.Parallel(num_aligned_experts):
+                                sj = scores_ub[j]
+                                T.reducer_update(max_red[0], sj)
+                            T.finalize_reducer(max_red, max_score_ub)
 
-                with T.SimdVF(lanes=vector_length):
-                    for k in T.serial(num_topk):
-                        # Get max value.
-                        T.reduce_max(scores_ub, max_ub, dim=1)
-                        # Get minimal idx for all values equal to max.
-                        for r, i in T.Parallel(block_m, num_aligned_experts):
-                            index_ub[r, i] = T.Select(
-                                scores_ub[r, i] == max_ub[r],
-                                i,
-                                T.max_value(T.int32),
-                            )
-                        T.reduce_min(index_ub, winner_ub, dim=1)
-                        # Mask out the winner lane so the next k picks the next best.
-                        for r, i in T.Parallel(block_m, num_aligned_experts):
-                            if i == winner_ub[r]:
-                                scores_ub[r, i] = -T.infinity(T.float32)
-                        for r in T.Parallel(block_m):
-                            out_ub[r, 2 * k] = winner_ub[r]
-                            out_ub[r, 2 * k + 1] = T.int32(0)
+                            # argmin over (score == max ? idx : INT_MAX), folded
+                            # straight into the reducer: no 64-lane candidate
+                            # buffer and no second full-row store/load.
+                            T.reducer_init(idx_red)
+                            for j in T.Parallel(num_aligned_experts):
+                                cand = T.Select(scores_ub[j] == max_score_ub[0], j, 2147483647)
+                                T.reducer_update(idx_red[0], cand)
+                            T.finalize_reducer(idx_red, winner_ub)
 
-                T.copy(out_ub[:rows_here, : num_topk * 2], topk_idx_view[row_start : row_start + rows_here, :])
+                            out_ub[2 * k] = winner_ub[0]
+                            out_ub[2 * k + 1] = 0
+                            for j in T.Parallel(num_aligned_experts):
+                                if j == winner_ub[0]:
+                                    scores_ub[j] = float('-inf')
+
+                    T.copy(out_ub[:num_topk * 2], topk_idx_view[row, :])
+
+            T.device_assert(invalid_all_ub[0] == 0, msg='topk_gate input contains nan or inf!')
 
     return topk_gate_kernel_pto
