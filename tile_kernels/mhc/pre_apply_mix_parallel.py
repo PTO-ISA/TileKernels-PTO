@@ -98,39 +98,18 @@ def mhc_pre_apply_mix_bwd_parallel(o_grad, x, mix, x_grad, h_blk, num_stages, nu
                 T.copy(x_grad[pid_n, 0, pid_h * h_blk], x_grad_ub)
 
                 with T.SimdVF(lanes=64):
-                    # Single sweep per (m, lane), 8-way chunk unroll: the
-                    # x_grad updates and the mix_grad accumulation share the
-                    # widened o_grad/x reads, and folding eight products per
-                    # accumulator round-trip amortizes the UB RMW that the
-                    # VMI port kept in a vector register (no private reducer
-                    # storage on the Parallel path yet).
                     for m, lane in T.Parallel(mhc, _VEC):
-                        for c4 in T.serial(num_chunks // 8):
-                            for u in range(8):
-                                x_grad_ub[m, (8 * c4 + u) * _VEC + lane] = T.Cast(
-                                    'bfloat16',
-                                    T.Cast('float32', x_grad_ub[m, (8 * c4 + u) * _VEC + lane])
-                                    + T.Cast('float32', o_grad_ub[(8 * c4 + u) * _VEC + lane]) * mix_ub[m],
-                                )
-                            mix_grad_acc[m, lane] = sum(
-                                (
-                                    T.Cast('float32', o_grad_ub[(8 * c4 + u) * _VEC + lane])
-                                    * T.Cast('float32', x_ub[m, (8 * c4 + u) * _VEC + lane])
-                                    for u in range(8)
-                                ),
-                                mix_grad_acc[m, lane],
+                        acc = T.alloc_var(T.float32)
+                        acc = mix_grad_acc[m, lane]
+                        weight = mix_ub[m]
+                        for chunk in T.serial(num_chunks):
+                            col = chunk * _VEC + lane
+                            dy = T.Cast('float32', o_grad_ub[col])
+                            x_grad_ub[m, col] = T.Cast(
+                                'bfloat16', T.Cast('float32', x_grad_ub[m, col]) + dy * weight
                             )
-                        for ct in range(num_chunks - num_chunks % 8, num_chunks):
-                            x_grad_ub[m, ct * _VEC + lane] = T.Cast(
-                                'bfloat16',
-                                T.Cast('float32', x_grad_ub[m, ct * _VEC + lane])
-                                + T.Cast('float32', o_grad_ub[ct * _VEC + lane]) * mix_ub[m],
-                            )
-                            mix_grad_acc[m, lane] = (
-                                mix_grad_acc[m, lane]
-                                + T.Cast('float32', o_grad_ub[ct * _VEC + lane])
-                                * T.Cast('float32', x_ub[m, ct * _VEC + lane])
-                            )
+                            acc = acc + dy * T.Cast('float32', x_ub[m, col])
+                        mix_grad_acc[m, lane] = acc
 
                 T.copy(x_grad_ub, x_grad[pid_n, 0, pid_h * h_blk])
 
