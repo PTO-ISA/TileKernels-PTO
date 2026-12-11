@@ -41,12 +41,24 @@ def get_per_block_cast_kernel_pto(
     sf_stride = T.dynamic('sf_stride')
 
     vec_size = 128
-    num_blk_per_vec = vec_size // num_per_channels  # blocks (reducers) per 128-column chunk
+    # Grouped FP32 reduce/broadcast move a whole batch of coefficients per
+    # vector: 128 lanes cover exactly num_blk_per_vec (== 4) blocks of
+    # num_per_channels columns, and the planner wants complete groups, so the
+    # tile must tile into whole vectors of blocks.
+    num_blk_per_vec = vec_size // num_per_channels
+    assert num_sf_cols_per_block % num_blk_per_vec == 0
+    sf_inv_dtype = get_sf_inv_dtype(in_config.dtype, out_config)
+
+    # The tile still walks chunks one vector at a time.  A reducer whose output
+    # count exceeds one vector materializes to an 8-element vreg array
+    # (slots = outputs / batch), and PTOAS cannot promote a vreg array declared
+    # inside a loop to SSA values: "the declaration must live in the entry block
+    # of a single-block function; a declaration inside a loop is promotable only
+    # once that loop unrolls".  Keeping outputs == num_blk_per_vec gives
+    # slots == 1, i.e. the scalar accumulator the chunked form already had.
     num_chunks = block_k // vec_size
-    # One scale per (num_per_channels, num_per_channels) block: a chunk's segment
-    # is exactly num_blk_per_vec elements. The vectorizer emits the store as a
-    # static prefix predicate, which lowers to an exact unaligned streaming store
-    # (vstus/vstas), so the segment no longer has to be padded to 32 bytes.
+    # One scale per (num_per_channels, num_per_channels) block, so a chunk owns
+    # exactly num_blk_per_vec consecutive slots of amax_ub / inv_ub.
     sf_chunk_stride = num_blk_per_vec
 
 
@@ -69,23 +81,6 @@ def get_per_block_cast_kernel_pto(
         inv = T.reinterpret((254 - exp) << 23, T.float32)
         return scale, inv
 
-    def accumulate_block_max(accs, col, value):
-        for k, acc in enumerate(accs):
-            keep = T.Select(col < (k + 1) * num_per_channels, T.Select(col < k * num_per_channels, 0.0, value), 0.0)
-            T.evaluate(T.reducer_update(acc[0], keep))
-
-    def select_ub_block(values, base, col):
-        # Plain Python (untraced): expand "which block owns this lane" into a
-        # comparison chain over lane-uniform UB reads.  Indexing by col directly
-        # would be a per-lane load of a scalar array (gather), which costs a vgather
-        # and feeds the layout solver the strided pattern that makes it blow up.
-        # TODO(support runtime indexing of a reducer array): with that, this chain
-        # becomes one grouped read plus a broadcast (PTO-ISA/tilelang#18).
-        value = values[base + num_blk_per_vec - 1]
-        for k in range(num_blk_per_vec - 1):
-            value = T.Select(col < (k + 1) * num_per_channels, values[base + k], value)
-        return value
-
     @T.macro
     def store_scale(sf_ub, sf_row, index, value):
         if out_config.use_packed_ue8m0:
@@ -103,44 +98,45 @@ def get_per_block_cast_kernel_pto(
     @T.macro
     def quant_block(x_ub, sf_ub, amax_ub, inv_ub, out_ub, sf_row):
         with T.SimdVF(lanes=vec_size):
-            for chunk in T.serial(block_k // vec_size):
-                block_amax = [T.alloc_local((1,), T.float32) for _ in range(num_blk_per_vec)]
-
+            for chunk in T.serial(num_chunks):
                 if not cast_only:
-                    accs = [T.alloc_reducer((1,), T.float32, op='max') for _ in range(num_blk_per_vec)]
-                    for acc in accs:
-                        T.reducer_init(acc, out_config.clamp_min_value)
-                    for col in T.Parallel(vec_size):
-                        # Row pass first: one per-lane register accumulator holds the
-                        # column maximum, so x is loaded once per row.  The block
-                        # routing then runs once per column instead of once per row.
+                    # One reducer epoch for the chunk.  The leading Parallel
+                    # axis *is* the block index, so every lane contributes
+                    # directly to its own block: the old routing chain (one
+                    # Select per block per element, feeding the other blocks a
+                    # neutral 0.0) is gone.
+                    acc = T.alloc_reducer((num_blk_per_vec,), T.float32, op='max')
+                    T.reducer_init(acc, out_config.clamp_min_value)
+                    for sf_col, col in T.Parallel(num_blk_per_vec, num_per_channels):
+                        # Row pass first: one per-lane register accumulator holds
+                        # the column maximum, so x is loaded once per row.
                         if in_config.dtype == T.bfloat16:
-                            # bf16 input accumulates in bf16 and widens once, like the
-                            # ASC and VMI kernels: no cast inside the row loop.
+                            # bf16 input accumulates in bf16 and widens once, like
+                            # the ASC and VMI kernels: no cast inside the row loop.
                             col_amax = T.alloc_var(T.bfloat16, init=T.bfloat16(0.0))
                         else:
                             col_amax = T.alloc_var(T.float32, init=0.0)
                         for row in T.serial(num_per_tokens):
-                            col_amax = T.max(col_amax, T.abs(x_ub[row, chunk * vec_size + col]))
-                        accumulate_block_max(accs, col, T.cast(col_amax, T.float32))
-                    for acc, amax in zip(accs, block_amax):
-                        T.finalize_reducer(acc, amax)
-                else:
-                    for k, amax in enumerate(block_amax):
-                        amax[0] = sf_ub[0, chunk * sf_chunk_stride + k]
+                            col_amax = T.max(
+                                col_amax,
+                                T.abs(x_ub[row, chunk * vec_size + sf_col * num_per_channels + col]),
+                            )
+                        T.reducer_update(acc[sf_col], T.cast(col_amax, T.float32))
+                    # Grouped publication straight into the UB slot the derive
+                    # unit reads by lane: no local result array, no per-block
+                    # staging store.  `combine != 1` keeps this off the 32-byte
+                    # alignment contract, so the 4-slot chunk segment is legal.
+                    T.finalize_reducer(
+                        acc, amax_ub[chunk * sf_chunk_stride:chunk * sf_chunk_stride + num_blk_per_vec]
+                    )
 
-                # Stage the per-block maxima in UB: the derive unit addresses them
-                # by lane, one lane per block.
-                for k, amax in enumerate(block_amax):
-                    amax_ub[chunk * num_blk_per_vec + k] = amax[0]
-
-                # One lane per reducer result: the scale goes out contiguously and the
+                # One lane per block: the scale goes out contiguously and the
                 # inverse is staged in UB for the quantization unit.
                 for sf_col in T.Parallel(num_blk_per_vec):
-                    index = chunk * num_blk_per_vec + sf_col
+                    index = chunk * sf_chunk_stride + sf_col
                     if cast_only:
                         # The caller's sf *is* the scale; only the inverse is ours.
-                        scale = amax_ub[index]
+                        scale = sf_ub[0, index]
                         if out_config.round_sf:
                             exponent = T.reinterpret(scale, T.uint32) >> 23
                             inverse = T.reinterpret((254 - exponent) << 23, T.float32)
@@ -148,13 +144,18 @@ def get_per_block_cast_kernel_pto(
                             inverse = 1.0 / scale
                     else:
                         scale, inverse = get_scale_and_inv(amax_ub[index])
-                        store_scale(sf_ub, sf_row, chunk * sf_chunk_stride + sf_col, scale)
-                    inv_ub[chunk * sf_chunk_stride + sf_col] = inverse
+                        store_scale(sf_ub, sf_row, index, scale)
+                    inv_ub[index] = inverse
 
                 if not sf_only:
                     for col in T.Parallel(vec_size):
-                        inverse = select_ub_block(inv_ub, chunk * sf_chunk_stride, col)
-                        inverse = T.cast(inverse, T.bfloat16) if get_sf_inv_dtype(in_config.dtype, out_config) == T.bfloat16 else inverse
+                        # `col // num_per_channels` is a grouped read: the
+                        # vectorizer emits one num_blk_per_vec-slot vload plus a
+                        # grouped vbrc that hands each lane its own block
+                        # coefficient, replacing the num_blk_per_vec-deep Select
+                        # chain (PTO-ISA/tilelang#18).
+                        inverse = inv_ub[chunk * sf_chunk_stride + col // num_per_channels]
+                        inverse = T.cast(inverse, T.bfloat16) if sf_inv_dtype == T.bfloat16 else inverse
                         for row in T.serial(num_per_tokens):
                             x = x_ub[row, chunk * vec_size + col]
                             if in_config.dtype == T.bfloat16 and out_config.round_sf:
@@ -187,19 +188,20 @@ def get_per_block_cast_kernel_pto(
     ):
         with T.Kernel(num_vec_cores) as core_id:
             x_ub = T.alloc_shared((block_m, block_k), in_config.dtype)
-            # The store stride is unpadded (see sf_chunk_stride), but a versioned
-            # buffer still needs a 32-byte-aligned version slot: pad the row tail
-            # only, so the per-chunk segments keep their exact length.
+            # The SF row is written with one contiguous run of
+            # num_sf_cols_per_block lanes (see store_scale): pad the row tail
+            # only, so the run keeps its exact length and stays 32-byte aligned
+            # at its start.
             sf_cols = align(num_sf_cols_per_block, 32 * 8 // sf_ub_dtype.bits)
             if out_config.use_tma_aligned_col_major_sf:
                 sf_ub = T.alloc_shared((sf_cols, token_group), sf_ub_dtype)
             else:
                 sf_ub = T.alloc_shared((token_group, sf_cols), sf_ub_dtype)
             out_ub = T.alloc_shared((block_m, block_k), out_config.dtype)
-            # Per-block staging: maxima for the derive unit, inverses for the
-            # quantization unit.
+            # Per-block staging: maxima for the derive unit (the grouped
+            # finalize destination) and inverses for the quantization unit.
             amax_ub = T.alloc_shared((num_sf_cols_per_block,), T.float32)
-            inv_ub = T.alloc_shared((num_chunks * sf_chunk_stride,), T.float32)
+            inv_ub = T.alloc_shared((num_sf_cols_per_block,), T.float32)
 
             versions = {
                 x_ub: num_stages,
