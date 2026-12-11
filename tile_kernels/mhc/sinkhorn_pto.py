@@ -3,7 +3,7 @@ from tilelang.ascend import language as T
 
 
 @tilelang.jit(target='pto')
-def mhc_sinkhorn_fwd_parallel(
+def mhc_sinkhorn_fwd_pto(
     comb_res_mix,
     comb_res_mix_out,
     repeat: int,
@@ -207,7 +207,7 @@ def mhc_sinkhorn_fwd_parallel(
 
 
 @tilelang.jit(target='pto')
-def mhc_sinkhorn_bwd_parallel(
+def mhc_sinkhorn_bwd_pto(
     grad_output,
     x,
     grad_input,
