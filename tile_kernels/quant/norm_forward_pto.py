@@ -295,7 +295,7 @@ def get_norm_forward_kernel_pto(
                 transposed_sf_bytes = T.view(transposed_sf_ub, (sf_size // sf_pack, sf_rows * sf_word_dtype.bytes), T.uint8)
                 out_sf_bytes = T.StridedTensor(
                     (batch, num_sf_words, num_tokens * sf_word_dtype.bytes),
-                    (out_sf_batch_stride, out_sf_stride, 1),
+                    (out_sf_batch_stride * out_config.sf_dtype.bytes, out_sf_stride * out_config.sf_dtype.bytes, 1),
                     T.uint8,
                     data=out_sf.data,
                 )
@@ -336,11 +336,13 @@ def get_norm_forward_kernel_pto(
                         T.copy(
                             x[batch_id, token_start : token_start + rows_per_tile, :hidden],
                             T.reshape(x_ub, (rows_per_tile, padded_hidden))[:, :hidden],
+                            l2_cache_ctrl='NOTALLOC_KEEP',
                         )
                         if with_residual:
                             T.copy(
                                 residual[batch_id, token_start : token_start + rows_per_tile, :hidden],
                                 T.reshape(residual_ub, (rows_per_tile, padded_hidden))[:, :hidden],
+                                l2_cache_ctrl='NOTALLOC_KEEP',
                             )
                         with T.SimdVF(lanes=128):
                             if hidden != padded_hidden:
