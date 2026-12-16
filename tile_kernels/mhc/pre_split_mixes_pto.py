@@ -190,17 +190,20 @@ def mhc_pre_split_mixes_fwd_simd_mhc4_pto(
 
             with T.SimdVF(lanes=_VEC):
                 for lane in T.Parallel(_VEC):
+                    # Hoist loop-invariant UB loads outside T.serial so they stay in
+                    # registers across all serial iterations instead of reloading UB.
+                    s0, s1, s2 = scale_ub[0], scale_ub[1], scale_ub[2]
+                    pre_b, post_b, comb_b = base_vec_ub[0, lane], base_vec_ub[1, lane], base_vec_ub[2, lane]
+
                     for v in T.serial(num_pre_vecs):
-                        pre_val = input_mixes_ub[v * 16 + (lane >> 2), lane & 3] * scale_ub[0] + base_vec_ub[0, lane]
+                        pre_val = input_mixes_ub[v * 16 + (lane >> 2), lane & 3] * s0 + pre_b
                         pre_flat[v * _VEC + lane] = 1.0 / (T.exp(0.0 - pre_val) + 1.0) + mhc_pre_eps
 
-                        post_val = input_mixes_ub[v * 16 + (lane >> 2), (lane & 3) + 4] * scale_ub[1] + base_vec_ub[1, lane]
+                        post_val = input_mixes_ub[v * 16 + (lane >> 2), (lane & 3) + 4] * s1 + post_b
                         post_flat[v * _VEC + lane] = (1.0 / (T.exp(0.0 - post_val) + 1.0)) * mhc_post_mult_value
 
                     for v in T.serial(num_comb_vecs):
-                        comb_flat[v * _VEC + lane] = (
-                            input_mixes_ub[v * 4 + (lane >> 4), (lane & 15) + 8] * scale_ub[2] + base_vec_ub[2, lane]
-                        )
+                        comb_flat[v * _VEC + lane] = input_mixes_ub[v * 4 + (lane >> 4), (lane & 15) + 8] * s2 + comb_b
 
             T.copy(pre_layer_mix_ub, pre_layer_mix[pid * token_block_size, 0])
             T.copy(post_layer_mix_ub, post_layer_mix[pid * token_block_size, 0])
