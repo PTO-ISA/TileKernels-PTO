@@ -6,37 +6,15 @@ from tilelang.ascend import language as T
 _VEC = 64
 
 
-def mhc_post_fwd_pto(comb_res_mix, residual, post_layer_mix, x, out, h_blk, num_vec_cores):
-    n, mhc, hidden = residual.shape
-    small = n <= 512
-    # Three half-width tiles fit in UB for these widths. Avoid allocating L2
-    # lines for the streaming inputs and output as we rotate through tokens.
-    triple_buffer = small and mhc == 4 and hidden in (4096, 5120, 7168)
-    if triple_buffer:
-        h_blk = hidden // 2
-    elif mhc == 4 and hidden in (4096, 5120):
-        h_blk = hidden
-    return _mhc_post_fwd_pto(
-        comb_res_mix, residual, post_layer_mix, x, out, h_blk, num_vec_cores, small, 3 if triple_buffer else 2
-    )
-
-
-def mhc_post_bwd_pto(d_o, comb_res_mix, residual, post_layer_mix, x, h_blk, num_stages, num_vec_cores):
-    n, _, hidden = residual.shape
-    if hidden in (4096, 5120, 7168):
-        h_blk = hidden // 2
-        num_stages = 2
-    return _mhc_post_bwd_pto(d_o, comb_res_mix, residual, post_layer_mix, x, h_blk, num_stages, num_vec_cores, n <= 512)
-
-
+# The mHC post operator uses four residual streams.
 @tilelang.jit(target='pto')
-def _mhc_post_fwd_pto(comb_res_mix, residual, post_layer_mix, x, out, h_blk, num_vec_cores: int, small: bool, num_stages: int):
+def mhc_post_fwd_pto(comb_res_mix, residual, post_layer_mix, x, out, h_blk, num_vec_cores: int):
     """Ascend forward.
 
     ``out[n, mo, h] = post_layer_mix[n, mo] * x[n, h]
                       + sum_mi comb_res_mix[n, mi, mo] * residual[n, mi, h]``
     """
-    num_tokens = T.const('num_tokens')
+    num_tokens = T.dynamic('num_tokens')
     mhc = T.const('mhc')
     hidden = T.const('hidden')
     comb_res_mix: T.Tensor[(num_tokens, mhc, mhc), T.float32]
@@ -45,9 +23,7 @@ def _mhc_post_fwd_pto(comb_res_mix, residual, post_layer_mix, x, out, h_blk, num
     x: T.Tensor[(num_tokens, hidden), T.bfloat16]
     out: T.Tensor[(num_tokens, mhc, hidden), T.bfloat16]
 
-    stream_io = not small or num_stages == 3
-    load_policy = 'notalloc_drop' if stream_io else 'normal_fv'
-    store_policy = 'notalloc_ci' if stream_io else 'normal_fv'
+    num_stages = 3
     num_hidden_tiles = T.ceildiv(hidden, h_blk)
 
     with T.Kernel(num_vec_cores) as core_id:
@@ -56,8 +32,6 @@ def _mhc_post_fwd_pto(comb_res_mix, residual, post_layer_mix, x, out, h_blk, num
         comb_res_mix_ub = T.alloc_shared((mhc, mhc), T.float32)
         post_layer_mix_ub = T.alloc_shared((T.ceildiv(mhc, 8) * 8,), T.float32)
         out_ub = T.alloc_shared((mhc, h_blk), T.bfloat16)
-        if small and mhc == 4:
-            offsets = T.alloc_shared((_VEC,), T.uint32)
         T.annotate_buffer_versions(
             {
                 residual_ub: num_stages,
@@ -68,99 +42,80 @@ def _mhc_post_fwd_pto(comb_res_mix, residual, post_layer_mix, x, out, h_blk, num
             }
         )
 
-        # A shared zero index makes every lane gather the same weight, once per tile.
-        if small and mhc == 4:
-            with T.SimdVF(lanes=_VEC):
-                T.clear(offsets)
-
         for pid_n, pid_h in T.Persistent([num_tokens, num_hidden_tiles], num_vec_cores, core_id, group_size=1, num_stages=num_stages):
             T.copy(comb_res_mix[pid_n, 0, 0], comb_res_mix_ub)
             T.copy(post_layer_mix[pid_n, 0], post_layer_mix_ub[0:mhc])
-            T.copy(residual[pid_n, 0, pid_h * h_blk], residual_ub, l2_cache_ctrl=load_policy)
-            T.copy(x[pid_n, pid_h * h_blk], x_ub, l2_cache_ctrl=load_policy)
+            T.copy(residual[pid_n, 0, pid_h * h_blk], residual_ub)
+            T.copy(x[pid_n, pid_h * h_blk], x_ub)
 
             with T.SimdVF(lanes=_VEC):
                 # All four output rows share each widened input at this column.
-                if mhc == 4:
-                    for lane in T.Parallel(_VEC):
-                        offset = offsets[lane] if small else 0
-                        post0 = post_layer_mix_ub[offset]
-                        mix00 = comb_res_mix_ub[0, offset]
-                        mix10 = comb_res_mix_ub[1, offset]
-                        mix20 = comb_res_mix_ub[2, offset]
-                        mix30 = comb_res_mix_ub[3, offset]
-                        post1 = post_layer_mix_ub[1 + offset]
-                        mix01 = comb_res_mix_ub[0, 1 + offset]
-                        mix11 = comb_res_mix_ub[1, 1 + offset]
-                        mix21 = comb_res_mix_ub[2, 1 + offset]
-                        mix31 = comb_res_mix_ub[3, 1 + offset]
-                        post2 = post_layer_mix_ub[2 + offset]
-                        mix02 = comb_res_mix_ub[0, 2 + offset]
-                        mix12 = comb_res_mix_ub[1, 2 + offset]
-                        mix22 = comb_res_mix_ub[2, 2 + offset]
-                        mix32 = comb_res_mix_ub[3, 2 + offset]
-                        post3 = post_layer_mix_ub[3 + offset]
-                        mix03 = comb_res_mix_ub[0, 3 + offset]
-                        mix13 = comb_res_mix_ub[1, 3 + offset]
-                        mix23 = comb_res_mix_ub[2, 3 + offset]
-                        mix33 = comb_res_mix_ub[3, 3 + offset]
-                        for c in T.serial(h_blk // _VEC):
-                            h = c * _VEC + lane
-                            x_val = T.Cast('float32', x_ub[h])
-                            res0 = T.Cast('float32', residual_ub[0, h])
-                            res1 = T.Cast('float32', residual_ub[1, h])
-                            res2 = T.Cast('float32', residual_ub[2, h])
-                            res3 = T.Cast('float32', residual_ub[3, h])
-                            out_ub[0, h] = T.Cast(
-                                'bfloat16',
-                                ((((x_val * post0
-                                   + res0 * mix00)
-                                   + res1 * mix10)
-                                   + res2 * mix20)
-                                   + res3 * mix30),
-                            )
-                            out_ub[1, h] = T.Cast(
-                                'bfloat16',
-                                ((((x_val * post1
-                                   + res0 * mix01)
-                                   + res1 * mix11)
-                                   + res2 * mix21)
-                                   + res3 * mix31),
-                            )
-                            out_ub[2, h] = T.Cast(
-                                'bfloat16',
-                                ((((x_val * post2
-                                   + res0 * mix02)
-                                   + res1 * mix12)
-                                   + res2 * mix22)
-                                   + res3 * mix32),
-                            )
-                            out_ub[3, h] = T.Cast(
-                                'bfloat16',
-                                ((((x_val * post3
-                                   + res0 * mix03)
-                                   + res1 * mix13)
-                                   + res2 * mix23)
-                                   + res3 * mix33),
-                            )
-                else:
-                    for mo, h in T.Parallel(mhc, h_blk):
-                        out_ub[mo, h] = T.Cast(
+                for lane in T.Parallel(_VEC):
+                    post0 = post_layer_mix_ub[0]
+                    mix00 = comb_res_mix_ub[0, 0]
+                    mix10 = comb_res_mix_ub[1, 0]
+                    mix20 = comb_res_mix_ub[2, 0]
+                    mix30 = comb_res_mix_ub[3, 0]
+                    post1 = post_layer_mix_ub[1]
+                    mix01 = comb_res_mix_ub[0, 1]
+                    mix11 = comb_res_mix_ub[1, 1]
+                    mix21 = comb_res_mix_ub[2, 1]
+                    mix31 = comb_res_mix_ub[3, 1]
+                    post2 = post_layer_mix_ub[2]
+                    mix02 = comb_res_mix_ub[0, 2]
+                    mix12 = comb_res_mix_ub[1, 2]
+                    mix22 = comb_res_mix_ub[2, 2]
+                    mix32 = comb_res_mix_ub[3, 2]
+                    post3 = post_layer_mix_ub[3]
+                    mix03 = comb_res_mix_ub[0, 3]
+                    mix13 = comb_res_mix_ub[1, 3]
+                    mix23 = comb_res_mix_ub[2, 3]
+                    mix33 = comb_res_mix_ub[3, 3]
+                    for c in T.serial(h_blk // _VEC):
+                        h = c * _VEC + lane
+                        x_val = T.Cast('float32', x_ub[h])
+                        res0 = T.Cast('float32', residual_ub[0, h])
+                        res1 = T.Cast('float32', residual_ub[1, h])
+                        res2 = T.Cast('float32', residual_ub[2, h])
+                        res3 = T.Cast('float32', residual_ub[3, h])
+                        out_ub[0, h] = T.Cast(
                             'bfloat16',
-                            sum(
-                                (
-                                    comb_res_mix_ub[mi, mo] * T.Cast('float32', residual_ub[mi, h])
-                                    for mi in range(mhc)
-                                ),
-                                post_layer_mix_ub[mo] * T.Cast('float32', x_ub[h]),
-                            ),
+                            ((((x_val * post0
+                               + res0 * mix00)
+                               + res1 * mix10)
+                               + res2 * mix20)
+                               + res3 * mix30),
+                        )
+                        out_ub[1, h] = T.Cast(
+                            'bfloat16',
+                            ((((x_val * post1
+                               + res0 * mix01)
+                               + res1 * mix11)
+                               + res2 * mix21)
+                               + res3 * mix31),
+                        )
+                        out_ub[2, h] = T.Cast(
+                            'bfloat16',
+                            ((((x_val * post2
+                               + res0 * mix02)
+                               + res1 * mix12)
+                               + res2 * mix22)
+                               + res3 * mix32),
+                        )
+                        out_ub[3, h] = T.Cast(
+                            'bfloat16',
+                            ((((x_val * post3
+                               + res0 * mix03)
+                               + res1 * mix13)
+                               + res2 * mix23)
+                               + res3 * mix33),
                         )
 
-            T.copy(out_ub, out[pid_n, 0, pid_h * h_blk], l2_cache_ctrl=store_policy)
+            T.copy(out_ub, out[pid_n, 0, pid_h * h_blk])
 
 
 @tilelang.jit(target='pto')
-def _mhc_post_bwd_pto(d_o, comb_res_mix, residual, post_layer_mix, x, h_blk, num_stages, num_vec_cores: int, small: bool):
+def mhc_post_bwd_pto(d_o, comb_res_mix, residual, post_layer_mix, x, h_blk, num_stages, num_vec_cores: int):
     """Ascend backward.
 
     d_x[n, h] = sum_mo d_o[n, mo, h] * post_layer_mix[n, mo]
@@ -168,7 +123,7 @@ def _mhc_post_bwd_pto(d_o, comb_res_mix, residual, post_layer_mix, x, h_blk, num
     d_residual[n, mi, h] = sum_mo d_o[n, mo, h] * comb_res_mix[n, mi, mo]
     d_comb_res_mix[n, mi, mo] = sum_h d_o[n, mo, h] * residual[n, mi, h]
     """
-    num_tokens = T.const('num_tokens')
+    num_tokens = T.dynamic('num_tokens')
     mhc = T.const('mhc')
     hidden = T.const('hidden')
     d_o: T.Tensor[(num_tokens, mhc, hidden), T.bfloat16]
@@ -181,10 +136,7 @@ def _mhc_post_bwd_pto(d_o, comb_res_mix, residual, post_layer_mix, x, h_blk, num
     d_residual = T.empty((num_tokens, mhc, hidden), T.bfloat16)
     d_post_layer_mix = T.empty((num_tokens, mhc), T.float32)
     d_x = T.empty((num_tokens, hidden), T.bfloat16)
-    assert mhc == 4, "mhc_post_bwd_pto requires four mHC streams"
 
-    load_policy = 'normal_fv' if small else 'notalloc_drop'
-    store_policy = 'normal_fv' if small else 'notalloc_ci'
     num_hidden_tiles = T.ceildiv(hidden, h_blk)
     num_chunks = h_blk // _VEC
 
@@ -200,7 +152,6 @@ def _mhc_post_bwd_pto(d_o, comb_res_mix, residual, post_layer_mix, x, h_blk, num
         d_comb_mix_ub = T.alloc_shared((mhc, mhc), T.float32)
         post_mix_acc = T.alloc_shared((mhc, _VEC), T.float32)
         comb_mix_acc = T.alloc_shared((mhc * mhc, _VEC), T.float32)
-        offsets = T.alloc_shared((_VEC,), T.uint32)
         T.annotate_buffer_versions(
             {
                 d_o_ub: num_stages,
@@ -220,8 +171,6 @@ def _mhc_post_bwd_pto(d_o, comb_res_mix, residual, post_layer_mix, x, h_blk, num
         d_post_total = T.Tensor((mhc,), T.float32, data=d_post_mix_ub.data, scope='shared.dyn')
         d_comb_total = T.Tensor((mhc * mhc,), T.float32, data=d_comb_mix_ub.data, scope='shared.dyn')
 
-        with T.SimdVF(lanes=_VEC):
-            T.clear(offsets)
         for pid_n in T.Persistent([num_tokens], num_vec_cores, core_id, group_size=1, num_stages=num_stages):
             T.copy(comb_res_mix[pid_n, 0, 0], comb_res_mix_ub)
             T.copy(post_layer_mix[pid_n, 0], post_layer_mix_ub[0:mhc])
@@ -231,26 +180,25 @@ def _mhc_post_bwd_pto(d_o, comb_res_mix, residual, post_layer_mix, x, h_blk, num
                 T.clear(comb_mix_acc)
 
             for pid_h in T.serial(num_hidden_tiles):
-                T.copy(d_o[pid_n, 0, pid_h * h_blk], d_o_ub, l2_cache_ctrl=load_policy)
-                T.copy(x[pid_n, pid_h * h_blk], x_ub, l2_cache_ctrl=load_policy)
-                T.copy(residual[pid_n, 0, pid_h * h_blk], residual_ub, l2_cache_ctrl=load_policy)
+                T.copy(d_o[pid_n, 0, pid_h * h_blk], d_o_ub)
+                T.copy(x[pid_n, pid_h * h_blk], x_ub)
+                T.copy(residual[pid_n, 0, pid_h * h_blk], residual_ub)
 
                 with T.SimdVF(lanes=_VEC):
                     # Keep one d_post accumulator per output stream across the tile.
                     for lane in T.Parallel(_VEC):
-                        offset = offsets[lane]
                         post0 = T.alloc_var(T.float32)
                         post0 = post_mix_acc[0, lane]
-                        mix0 = post_layer_mix_ub[offset]
+                        mix0 = post_layer_mix_ub[0]
                         post1 = T.alloc_var(T.float32)
                         post1 = post_mix_acc[1, lane]
-                        mix1 = post_layer_mix_ub[1 + offset]
+                        mix1 = post_layer_mix_ub[1]
                         post2 = T.alloc_var(T.float32)
                         post2 = post_mix_acc[2, lane]
-                        mix2 = post_layer_mix_ub[2 + offset]
+                        mix2 = post_layer_mix_ub[2]
                         post3 = T.alloc_var(T.float32)
                         post3 = post_mix_acc[3, lane]
-                        mix3 = post_layer_mix_ub[3 + offset]
+                        mix3 = post_layer_mix_ub[3]
                         for chunk in T.serial(num_chunks):
                             col = chunk * _VEC + lane
                             x_val = T.Cast('float32', x_ub[col])
@@ -270,33 +218,32 @@ def _mhc_post_bwd_pto(d_o, comb_res_mix, residual, post_layer_mix, x, h_blk, num
                         post_mix_acc[3, lane] = post3
                     # Each pair of residual rows shares four converted output gradients.
                     for pair, lane in T.Parallel(mhc // 2, _VEC):
-                        offset = offsets[lane]
                         row0 = pair * 2 + 0
                         acc00 = T.alloc_var(T.float32)
                         acc00 = comb_mix_acc[row0 * 4 + 0, lane]
-                        w00 = comb_res_mix_ub[row0, offset]
+                        w00 = comb_res_mix_ub[row0, 0]
                         acc01 = T.alloc_var(T.float32)
                         acc01 = comb_mix_acc[row0 * 4 + 1, lane]
-                        w01 = comb_res_mix_ub[row0, 1 + offset]
+                        w01 = comb_res_mix_ub[row0, 1]
                         acc02 = T.alloc_var(T.float32)
                         acc02 = comb_mix_acc[row0 * 4 + 2, lane]
-                        w02 = comb_res_mix_ub[row0, 2 + offset]
+                        w02 = comb_res_mix_ub[row0, 2]
                         acc03 = T.alloc_var(T.float32)
                         acc03 = comb_mix_acc[row0 * 4 + 3, lane]
-                        w03 = comb_res_mix_ub[row0, 3 + offset]
+                        w03 = comb_res_mix_ub[row0, 3]
                         row1 = pair * 2 + 1
                         acc10 = T.alloc_var(T.float32)
                         acc10 = comb_mix_acc[row1 * 4 + 0, lane]
-                        w10 = comb_res_mix_ub[row1, offset]
+                        w10 = comb_res_mix_ub[row1, 0]
                         acc11 = T.alloc_var(T.float32)
                         acc11 = comb_mix_acc[row1 * 4 + 1, lane]
-                        w11 = comb_res_mix_ub[row1, 1 + offset]
+                        w11 = comb_res_mix_ub[row1, 1]
                         acc12 = T.alloc_var(T.float32)
                         acc12 = comb_mix_acc[row1 * 4 + 2, lane]
-                        w12 = comb_res_mix_ub[row1, 2 + offset]
+                        w12 = comb_res_mix_ub[row1, 2]
                         acc13 = T.alloc_var(T.float32)
                         acc13 = comb_mix_acc[row1 * 4 + 3, lane]
-                        w13 = comb_res_mix_ub[row1, 3 + offset]
+                        w13 = comb_res_mix_ub[row1, 3]
                         for chunk in T.serial(num_chunks):
                             col = chunk * _VEC + lane
                             res0 = T.Cast('float32', residual_ub[row0, col])
@@ -326,14 +273,14 @@ def _mhc_post_bwd_pto(d_o, comb_res_mix, residual, post_layer_mix, x, h_blk, num
                         comb_mix_acc[row1 * 4 + 2, lane] = acc12
                         comb_mix_acc[row1 * 4 + 3, lane] = acc13
 
-                T.copy(d_x_ub, d_x[pid_n, pid_h * h_blk], l2_cache_ctrl=store_policy)
-                T.copy(d_residual_ub, d_residual[pid_n, 0, pid_h * h_blk], l2_cache_ctrl=store_policy)
+                T.copy(d_x_ub, d_x[pid_n, pid_h * h_blk])
+                T.copy(d_residual_ub, d_residual[pid_n, 0, pid_h * h_blk])
 
             with T.SimdVF(lanes=_VEC):
                 T.reduce_sum(post_mix_acc, d_post_total, dim=1)
                 T.reduce_sum(comb_mix_acc, d_comb_total, dim=1)
 
-            T.copy(d_post_mix_ub[0:mhc], d_post_layer_mix[pid_n, 0], l2_cache_ctrl=store_policy)
-            T.copy(d_comb_mix_ub, d_comb_res_mix[pid_n, 0, 0], l2_cache_ctrl=store_policy)
+            T.copy(d_post_mix_ub[0:mhc], d_post_layer_mix[pid_n, 0])
+            T.copy(d_comb_mix_ub, d_comb_res_mix[pid_n, 0, 0])
 
     return d_comb_res_mix, d_residual, d_post_layer_mix, d_x
