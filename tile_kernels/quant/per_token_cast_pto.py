@@ -1,15 +1,7 @@
-"""Per-token (per-row) FP8/FP4 cast on the PTO Parallel pipeline.
+"""Per-token FP8/FP4 cast with T.Parallel on PTO.
 
-Port of `per_token_cast_vmi.py`: everything outside `T.SimdVF` (buffer layout,
-`T.Persistent` traversal, `T.copy` staging) is unchanged, and the VMI intrinsics
-of each region are re-expressed as `T.Parallel` lane programs. One region per
-pass, so the passes do not pay extra VF calls.
-
-Two steps have no Parallel form yet, both marked TODO(tilelang):
-  * fp4 data buffers -- `VerifyParallelToPTO` rejects sub-byte element types, so
-    the `e2m1` stores only compile in `sf_only` mode;
-  * the fp32 divide of the non-rounded sf row -- the Parallel `/` is the ISA
-    hardware divide, which is not correctly rounded (see `compute_scale`).
+As in the ASC kernel, each quantization VF reduces a tile, computes its
+scales and optionally casts the values.
 """
 
 import math
@@ -64,9 +56,6 @@ def get_per_token_cast_kernel_pto(
     num_hidden_tiles = hidden // block_k
     sf_stride = 64
 
-    # Lane programs. A region keeps the logical lane count of the VMI vector it
-    # replaces (2048-bit register: 64 f32 / 128 16-bit / 256 u8); the Parallel
-    # units below may cover a smaller logical vector.
     hidden_lanes = 128                    # 128 columns per f32-domain chunk
     groups_per_hidden_vec = hidden_lanes // num_per_channels
     bf16_lanes = 256                      # 256 columns per bf16-domain chunk
@@ -90,13 +79,6 @@ def get_per_token_cast_kernel_pto(
         if out_config.use_packed_ue8m0:
             return T.cast(exponent, T.uint8, sat=False), inverse
         return T.reinterpret(exponent << 23, T.float32), inverse
-
-    def f32_to_bf16_round_odd(x):
-        """Round-half-to-odd f32 -> bf16 (source: `f32_to_bf16_round_odd`)."""
-        bits = T.reinterpret(x, T.uint32)
-        low = bits & T.uint32(0xFFFF)
-        high = bits >> 16
-        return T.reinterpret(T.cast(high | T.min(low, T.uint32(1)), T.uint16, sat=False), T.bfloat16)
 
     @T.macro
     def init_transpose_indices(indices):
@@ -168,23 +150,35 @@ def get_per_token_cast_kernel_pto(
                         out_ub[row, pair * hidden_lanes + col] = values * scale
 
     @T.macro
+    def reduce_amax(x_ub, amax_ub):
+        lanes = bf16_lanes if value_dtype == T.bfloat16 else hidden_lanes
+        groups_per_vec = lanes // num_per_channels
+        for row in T.serial(block_m):
+            for tile in T.unroll(block_k // lanes, explicit=True):
+                acc = T.alloc_reducer((groups_per_vec,), T.float32, op='max')
+                T.reducer_init(acc, out_config.clamp_min_value)
+                for group, col in T.Parallel(groups_per_vec, num_per_channels):
+                    index = tile * lanes + group * num_per_channels + col
+                    T.reducer_update(acc[group], T.abs(T.cast(x_ub[row, index], T.float32)))
+                base = row * sf_stride + tile * groups_per_vec
+                T.finalize_reducer(acc, amax_ub[base : base + groups_per_vec])
+
+    @T.macro
+    def compute_row_scales(amax_ub, sf_inv_ub, sf_dense_ub):
+        for row in T.serial(block_m):
+            for group in T.Parallel(num_groups):
+                scale, inverse = compute_scale(amax_ub[row * sf_stride + group])
+                sf_dense_ub[row, group] = scale
+                if value_dtype == T.bfloat16:
+                    sf_inv_ub[row, group] = T.cast(inverse, T.bfloat16)
+                else:
+                    sf_inv_ub[row, group] = inverse
+
+    @T.macro
     def quantize_bf16(x_ub, amax_ub, sf_inv_ub, sf_dense_ub, out_ub):
         with T.SimdVF(lanes=bf16_lanes):
-            # One 32-channel block per Parallel unit (source: `vcmax(group=8)`).
-            for row in T.serial(block_m):
-                for group in range(num_groups):
-                    acc = T.alloc_reducer((1,), T.float32, op='max')
-                    amax = T.alloc_local((1,), T.float32)
-                    T.reducer_init(acc, out_config.clamp_min_value)
-                    for col in T.Parallel(num_per_channels):
-                        T.reducer_update(acc[0], T.abs(T.cast(x_ub[row, group * num_per_channels + col], T.float32)))
-                    T.finalize_reducer(acc, amax)
-                    amax_ub[row, group] = amax[0]
-            for row in T.serial(block_m):
-                for group in T.Parallel(num_groups):
-                    scale, inverse = compute_scale(amax_ub[row, group])
-                    sf_dense_ub[row, group] = scale
-                    sf_inv_ub[row, group] = T.cast(inverse, T.bfloat16)
+            reduce_amax(x_ub, amax_ub)
+            compute_row_scales(amax_ub, sf_inv_ub, sf_dense_ub)
             if not sf_only:
                 for row in T.serial(block_m):
                     for tile in T.serial(block_k // bf16_lanes):
@@ -198,43 +192,34 @@ def get_per_token_cast_kernel_pto(
                                     T.cast(quantized, T.float32), T.float8_e4m3fn, round='rn', sat=True
                                 )
 
+    def f32_to_bf16_round_odd(x):
+        # Preserve a sticky bit to avoid double rounding when converting to FP4.
+        bits = T.reinterpret(x, T.uint32)
+        low = bits & T.uint32(0xFFFF)
+        high = bits >> 16
+        return T.reinterpret(T.cast(high | T.min(low, T.uint32(1)), T.uint16, sat=False), T.bfloat16)
+
     @T.macro
     def quantize_f32(x_ub, amax_ub, sf_inv_ub, sf_dense_ub, out_ub):
-        # A SIMD_VF region is one VF call plus a flag handshake: one region per pass.
         with T.SimdVF(lanes=hidden_lanes):
             if cast_only:
-                # The caller's sf *is* the scale; only the inverse is ours.
                 for row in T.serial(block_m):
                     for group in T.Parallel(num_groups):
                         sf_inv_ub[row, group] = 1.0 / sf_dense_ub[row, group]
             else:
-                for row in T.serial(block_m):
-                    for group in range(num_groups):
-                        acc = T.alloc_reducer((1,), T.float32, op='max')
-                        amax = T.alloc_local((1,), T.float32)
-                        T.reducer_init(acc, out_config.clamp_min_value)
-                        for col in T.Parallel(num_per_channels):
-                            T.reducer_update(
-                                acc[0], T.abs(T.cast(x_ub[row, group * num_per_channels + col], T.float32))
-                            )
-                        T.finalize_reducer(acc, amax)
-                        amax_ub[row, group] = amax[0]
-                for row in T.serial(block_m):
-                    for group in T.Parallel(num_groups):
-                        scale, inverse = compute_scale(amax_ub[row, group])
-                        sf_dense_ub[row, group] = scale
-                        sf_inv_ub[row, group] = inverse
+                reduce_amax(x_ub, amax_ub)
+                compute_row_scales(amax_ub, sf_inv_ub, sf_dense_ub)
             if not sf_only:
                 for row in T.serial(block_m):
-                    for pair in T.serial(block_k // hidden_lanes):
+                    for tile in T.serial(block_k // hidden_lanes):
                         for col in T.Parallel(hidden_lanes):
-                            inverse = sf_inv_ub[row, pair * groups_per_hidden_vec + col // num_per_channels]
-                            quantized = T.cast(x_ub[row, pair * hidden_lanes + col], T.float32) * inverse
+                            index = tile * hidden_lanes + col
+                            inverse = sf_inv_ub[row, tile * groups_per_hidden_vec + col // num_per_channels]
+                            quantized = T.cast(x_ub[row, index], T.float32) * inverse
                             if out_config.dtype == T.float4_e2m1fn:
-                                quantized_bf16 = f32_to_bf16_round_odd(quantized)
-                                out_ub[row, pair * hidden_lanes + col] = T.cast(quantized_bf16, T.float4_e2m1fn, round='rn')
+                                out_ub[row, index] = T.cast(f32_to_bf16_round_odd(quantized), T.float4_e2m1fn, round='rn')
                             else:
-                                out_ub[row, pair * hidden_lanes + col] = T.cast(quantized, T.float8_e4m3fn, round='rn', sat=True)
+                                out_ub[row, index] = T.cast(quantized, T.float8_e4m3fn, round='rn', sat=True)
 
     @T.prim_func
     def per_token_cast_kernel(
@@ -272,7 +257,7 @@ def get_per_token_cast_kernel_pto(
             else:
                 sf_out_ub = sf_dense_ub
 
-            amax_ub = T.alloc_shared((block_m, sf_stride), T.float32)
+            amax_ub = T.alloc_shared((block_m * sf_stride,), T.float32)
             scale_inv_ub = T.alloc_shared((block_m, sf_stride), value_dtype)
             if not in_config.with_sf:
                 if not cast_only:
