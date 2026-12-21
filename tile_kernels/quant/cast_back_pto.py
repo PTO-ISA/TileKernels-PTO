@@ -54,6 +54,14 @@ def get_cast_back_kernel_pto(
     num_hidden_tiles = T.ceildiv(hidden, block_k)
 
     use_lazy_packed_scale = in_config.use_packed_ue8m0 and not use_e2b_scale and num_per_channels == 32
+    use_scale_pair = (
+        num_per_tokens == 1
+        and use_lazy_packed_scale
+        and in_config.use_tma_aligned_col_major_sf
+        and in_config.dtype in (T.float8_e4m3fn, T.float4_e2m1fn)
+        and block_k % 128 == 0
+    )
+    pair_lanes = 64 if in_config.dtype == T.float8_e4m3fn else 128
     keep_unpacked_col_major = in_config.use_tma_aligned_col_major_sf and not in_config.use_packed_ue8m0
     sf_ub_shape = (num_sf_cols, num_sf_rows) if keep_unpacked_col_major else (num_sf_rows, num_sf_cols)
     if not in_config.use_packed_ue8m0:
@@ -133,6 +141,33 @@ def get_cast_back_kernel_pto(
                                     scale = sf_ub[group, col]
                                 value = T.cast(x_ub[group * num_per_tokens + row, col], T.float32)
                                 out_ub[group * num_per_tokens + row, col] = T.cast(value * scale, out_dtype)
+
+        elif use_scale_pair:
+            # Each packed word covers 64 columns. Load both words once instead of gathering per lane.
+            with T.SimdVF(lanes=pair_lanes):
+                for group in T.serial(num_sf_rows):
+                    for chunk in T.serial(block_k // 128):
+                        r0 = sf_ub[chunk * 2, group]
+                        r1 = sf_ub[chunk * 2 + 1, group]
+                        for lane in T.Parallel(pair_lanes):
+                            col = chunk * 128 + lane
+                            if in_config.dtype == T.float8_e4m3fn:
+                                # Select the exponent byte before widening so both loads can broadcast uint16.
+                                mask = T.Select(lane < 32, T.uint16(0x00FF), T.uint16(0xFF00))
+                                shift = T.Select(lane < 32, T.uint32(23), T.uint32(15))
+                                s0 = T.reinterpret(T.cast(r0 & mask, T.uint32) << shift, T.float32)
+                                s1 = T.reinterpret(T.cast(r1 & mask, T.uint32) << shift, T.float32)
+                                x0 = T.cast(x_ub[group, col], T.float32)
+                                x1 = T.cast(x_ub[group, col + 64], T.float32)
+                                out_ub[group, col] = T.cast(x0 * s0, out_dtype)
+                                out_ub[group, col + 64] = T.cast(x1 * s1, out_dtype)
+                            else:
+                                # Packed FP4 conversion requires at least 128 logical lanes.
+                                raw = T.Select(lane < 64, r0, r1)
+                                shift = T.Select(lane % 64 < 32, T.uint32(23), T.uint32(15))
+                                scale = T.reinterpret((T.cast(raw, T.uint32) << shift) & T.uint32(0x7F800000), T.float32)
+                                value = T.cast(x_ub[group, col], T.float32)
+                                out_ub[group, col] = T.cast(value * scale, out_dtype)
 
         elif use_e2b_scale:
             # Broadcast eight BF16 scales over 256 lanes while retaining BF16 multiplication.
