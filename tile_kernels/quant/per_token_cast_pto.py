@@ -1,9 +1,3 @@
-"""Per-token FP8/FP4 cast with T.Parallel on PTO.
-
-As in the ASC kernel, each quantization VF reduces a tile, computes its
-scales and optionally casts the values.
-"""
-
 import math
 
 import tilelang
@@ -56,9 +50,9 @@ def get_per_token_cast_kernel_pto(
     num_hidden_tiles = hidden // block_k
     sf_stride = 64
 
-    hidden_lanes = 128                    # 128 columns per f32-domain chunk
+    hidden_lanes = 128
     groups_per_hidden_vec = hidden_lanes // num_per_channels
-    bf16_lanes = 256                      # 256 columns per bf16-domain chunk
+    bf16_lanes = 256
     groups_per_bf16_vec = bf16_lanes // num_per_channels
 
     num_tokens = T.dynamic('num_tokens')
@@ -67,11 +61,8 @@ def get_per_token_cast_kernel_pto(
     x_sf_shape = get_sf_shape((num_tokens, hidden), in_config) if in_config.with_sf else (1, 1)
 
     def compute_scale(amax):
-        """Per-lane scale/inverse pair (source: `compute_scale` in the VMI kernel)."""
         clamped = T.max(amax, out_config.clamp_min_value)
         if not out_config.round_sf:
-            # TODO(tilelang): `/` is the ISA hardware divide here and is not correctly
-            # rounded; swap in the exact divide tier once the frontend exposes it.
             return clamped / quant_max, quant_max / clamped
         bits = T.reinterpret(clamped * inv_quant_max, T.uint32)
         exponent = ((bits - T.uint32(1)) >> 23) + T.uint32(1)
@@ -82,7 +73,6 @@ def get_per_token_cast_kernel_pto(
 
     @T.macro
     def init_transpose_indices(indices):
-        # Packed sf transposes u16 words (two groups per word), plain sf transposes f32.
         index_dtype = T.uint16 if out_config.use_packed_ue8m0 else T.uint32
         index_lanes = 128 if out_config.use_packed_ue8m0 else 64
         index_stride = sf_stride // pack_factor if out_config.use_packed_ue8m0 else sf_stride
@@ -92,7 +82,6 @@ def get_per_token_cast_kernel_pto(
 
     @T.macro
     def transpose_vectors(src, dst, indices, vector_lanes, num_output_groups):
-        """dst[g, m] = src[m, g]: `src`/`dst` are flat views, `indices` the gather table."""
         with T.SimdVF(lanes=vector_lanes):
             groups_per_vector = vector_lanes // block_m
             num_output_values = num_output_groups * block_m
@@ -121,8 +110,6 @@ def get_per_token_cast_kernel_pto(
     @T.macro
     def dequantize_input(x_ub, scales_ub, out_ub):
         if in_config.use_packed_ue8m0:
-            # Packed UE8M0: one byte per 32-channel block, contiguous in the single
-            # scale row this tile loads (row-major and column-major staging alike).
             scale_bytes = T.view(scales_ub, (align(num_groups, 32),), T.uint8)
         with T.SimdVF(lanes=hidden_lanes):
             for pair in T.serial(block_k // hidden_lanes):
@@ -274,10 +261,6 @@ def get_per_token_cast_kernel_pto(
                 [T.ceildiv(num_tokens, block_m), num_hidden_tiles],
                 num_vec_cores,
                 core_id,
-                # Full last dimension: keeps the traversal row-major (token outer,
-                # hidden tile inner). A smaller group size makes the realigned
-                # PersistentFor walk the domain column-major, which costs DMA
-                # locality on the wide shapes.
                 group_size=num_hidden_tiles,
                 num_stages=num_stages,
             ):
