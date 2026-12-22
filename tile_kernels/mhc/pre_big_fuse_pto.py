@@ -83,8 +83,8 @@ def mhc_pre_big_fuse_fwd_pto(
     inv_rms_group_size = T.float32(1.0 / (mhc * hidden))
 
     with T.Kernel(num_vec_cores) as core_id:
-        scale_ub = T.alloc_shared((3, 8), T.float32)
-        base_ub = T.alloc_shared((mhc3, 8), T.float32)
+        scale_ub = T.alloc_shared((8,), T.float32)
+        base_ub = T.alloc_shared((mhc3,), T.float32)
         mul_flat_ub = T.alloc_shared((tb * mhc3,), T.float32)
         sq_ub = T.alloc_shared((tb,), T.float32)
         rms_ub = T.alloc_shared((tb * mhc,), T.float32)
@@ -109,11 +109,8 @@ def mhc_pre_big_fuse_fwd_pto(
         pre_flat = T.Tensor((64,), T.float32, data=pre_ub.data, scope='shared.dyn')
         post_flat = T.Tensor((64,), T.float32, data=post_ub.data, scope='shared.dyn')
         comb_flat = T.Tensor((256,), T.float32, data=comb_out_ub.data, scope='shared.dyn')
-        with T.SimtVF(threads=32):
-            for i in T.Parallel(3):
-                scale_ub[i, 0] = mhc_scale[i]
-            for i in T.Parallel(mhc3):
-                base_ub[i, 0] = mhc_base[i]
+        T.copy(mhc_scale, scale_ub[0:3])
+        T.copy(mhc_base, base_ub)
 
         for pid in T.Persistent(
             [T.ceildiv(num_tokens, tb)],
@@ -133,8 +130,8 @@ def mhc_pre_big_fuse_fwd_pto(
                     col = i & 3
                     rms = _inv_rms(sq_ub[token], inv_rms_group_size, rms_eps)
                     rms_ub[i] = rms
-                    pre = _rounded((mul_flat_ub[token * 24 + col] * rms) * scale_ub[0, 0]) + base_ub[col, 0]
-                    post = _rounded((mul_flat_ub[token * 24 + col + 4] * rms) * scale_ub[1, 0]) + base_ub[col + 4, 0]
+                    pre = _rounded((mul_flat_ub[token * 24 + col] * rms) * scale_ub[0]) + base_ub[col]
+                    post = _rounded((mul_flat_ub[token * 24 + col + 4] * rms) * scale_ub[1]) + base_ub[col + 4]
                     pre_flat[i] = _sigmoid(pre) + T.float32(mhc_pre_eps)
                     post_flat[i] = _sigmoid(post) * T.float32(mhc_post_mult_value)
 
@@ -145,7 +142,7 @@ def mhc_pre_big_fuse_fwd_pto(
                     group = i >> 4
                     elem = i & 15
                     offset = group * 24 + elem + 8
-                    bias = base_ub[elem + 8, 0]
+                    bias = base_ub[elem + 8]
                     eps = T.float32(mhc_sinkhorn_eps)
                     x0 = T.alloc_var(T.float32)
                     x1 = T.alloc_var(T.float32)
@@ -153,13 +150,13 @@ def mhc_pre_big_fuse_fwd_pto(
                     x3 = T.alloc_var(T.float32)
                     # Each xk holds tokens 4*k through 4*k+3, with 16 lanes per token.
                     r0 = rms_ub[(group + 0) * 4]
-                    x0 = _rounded((mul_flat_ub[offset + 0] * r0) * scale_ub[2, 0]) + bias
+                    x0 = _rounded((mul_flat_ub[offset + 0] * r0) * scale_ub[2]) + bias
                     r1 = rms_ub[(group + 4) * 4]
-                    x1 = _rounded((mul_flat_ub[offset + 96] * r1) * scale_ub[2, 0]) + bias
+                    x1 = _rounded((mul_flat_ub[offset + 96] * r1) * scale_ub[2]) + bias
                     r2 = rms_ub[(group + 8) * 4]
-                    x2 = _rounded((mul_flat_ub[offset + 192] * r2) * scale_ub[2, 0]) + bias
+                    x2 = _rounded((mul_flat_ub[offset + 192] * r2) * scale_ub[2]) + bias
                     r3 = rms_ub[(group + 12) * 4]
-                    x3 = _rounded((mul_flat_ub[offset + 288] * r3) * scale_ub[2, 0]) + bias
+                    x3 = _rounded((mul_flat_ub[offset + 288] * r3) * scale_ub[2]) + bias
 
                     # Only the first row pass adds eps after the division.
                     x0 = _softmax(x0, eps)
