@@ -119,12 +119,16 @@ def get_per_channel_cast_kernel_pto(
                         col_base = chunk_base + vec_col
                         for col in T.Parallel(vec_cols):
                             col_amax = T.alloc_var(amax_dtype, init=T.cast(0.0, amax_dtype))
+                            if in_config.with_sf and in_config.use_packed_ue8m0:
+                                # Narrow only the lane offset to preserve the scalar gather base.
+                                sf_base = row_base * sf_row_stride + (col_base // 64) * sf_group_stride
+                                sf_offset = T.cast(
+                                    (col // 64) * sf_group_stride + (col % 64) // num_per_channels, T.uint16)
                             for row in T.serial(num_per_tokens):
                                 if in_config.with_sf:
                                     if use_bf16_compute:
-                                        sf_index = ((row_base + row) * sf_row_stride + ((col_base + col) // 64) * sf_group_stride +
-                                                    ((col_base + col) // num_per_channels) % (64 // num_per_channels))
-                                        input_scale = T.reinterpret(T.cast(sf_flat_ub[T.cast(sf_index, T.uint16)], T.uint16) << 7, T.bfloat16)
+                                        sf_index = sf_base + row * sf_row_stride + T.cast(sf_offset, T.int32)
+                                        input_scale = T.reinterpret(T.cast(sf_flat_ub[sf_index], T.uint16) << 7, T.bfloat16)
                                         value = T.cast(T.cast(x_ub[row_base + row, col_base + col], T.float32), T.bfloat16) * input_scale
                                     else:
                                         sf_block = (col_base + col) // num_per_channels
@@ -183,7 +187,6 @@ def get_per_channel_cast_kernel_pto(
             if out_config.use_packed_ue8m0:
                 packed_sf_ub = T.alloc_shared((sf_rows_per_group, block_k * pack_factor), T.uint8)
                 versions[packed_sf_ub] = num_stages
-
             T.annotate_buffer_versions(versions)
 
             for wave_id in T.Persistent(
