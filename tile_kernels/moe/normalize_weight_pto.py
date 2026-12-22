@@ -28,11 +28,17 @@ def get_normalize_weight_kernel_pto(num_topk: int, num_vec_cores: int):
                 T.copy(topk_weights[row : row + valid_rows, :], weights_ub[:valid_rows, :])
 
                 with T.SimdVF(lanes=lanes):
-                    T.reduce_sum(weights_ub, denom_ub, dim=1)
                     for i in T.Parallel(tile):
-                        denom_ub[i] = denom_ub[i] + T.float32(1e-20)
-                    for i, j in T.Parallel(tile, num_topk):
-                        norm_ub[i, j] = weights_ub[i, j] / denom_ub[i]
+                        acc = T.alloc_var(T.float32)
+                        acc = T.float32(0.0)
+                        for j in T.serial(num_topk):
+                            acc = acc + weights_ub[i, j]
+                        d = acc + T.float32(1e-20)
+                        denom_ub[i] = d
+                        inv = T.alloc_var(T.float32)
+                        inv = T.float32(1.0) / d
+                        for j in T.serial(num_topk):
+                            norm_ub[i, j] = weights_ub[i, j] * inv
 
                 T.copy(denom_ub[:valid_rows], denominator[row : row + valid_rows])
                 T.copy(norm_ub[:valid_rows, :], normalized_weights[row : row + valid_rows, :])
