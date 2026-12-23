@@ -10,10 +10,6 @@ def _rounded(x):
     return T.max(x, -T.infinity('float32'))
 
 
-def _inv_rms(sq, inv_size, eps):
-    return T.fdiv(T.float32(1), T.sqrt(_rounded(sq * inv_size) + T.float32(eps)))
-
-
 def _sigmoid(x):
     return T.fdiv(T.float32(1), T.exp(T.float32(0) - x) + T.float32(1))
 
@@ -95,12 +91,12 @@ def mhc_pre_big_fuse_fwd_pto(
         layer_input_ub = T.alloc_shared((tb, h_blk), T.bfloat16)
         T.annotate_buffer_versions(
             {
-                mul_flat_ub: (mix_stages, 'iteration'),
-                sq_ub: (mix_stages, 'iteration'),
-                rms_ub: (mix_stages, 'iteration'),
-                pre_ub: (mix_stages, 'iteration'),
-                post_ub: (mix_stages, 'iteration'),
-                comb_out_ub: (mix_stages, 'iteration'),
+                mul_flat_ub: mix_stages,
+                sq_ub: mix_stages,
+                rms_ub: mix_stages,
+                pre_ub: mix_stages,
+                post_ub: mix_stages,
+                comb_out_ub: mix_stages,
                 x_ub: num_stages,
                 layer_input_ub: num_stages,
             }
@@ -128,7 +124,10 @@ def mhc_pre_big_fuse_fwd_pto(
                     # Pre and post use four lanes per token.
                     token = i >> 2
                     col = i & 3
-                    rms = _inv_rms(sq_ub[token], inv_rms_group_size, rms_eps)
+                    rms = T.fdiv(
+                        T.float32(1),
+                        T.sqrt(_rounded(sq_ub[token] * inv_rms_group_size) + T.float32(rms_eps)),
+                    )
                     rms_ub[i] = rms
                     pre = _rounded((mul_flat_ub[token * 24 + col] * rms) * scale_ub[0]) + base_ub[col]
                     post = _rounded((mul_flat_ub[token * 24 + col + 4] * rms) * scale_ub[1]) + base_ub[col + 4]
@@ -197,19 +196,12 @@ def mhc_pre_big_fuse_fwd_pto(
                     x_ub,
                 )
                 with T.SimdVF(lanes=64):
-                    # PTOAS contracts the left product of the first add.
-                    # Seed with term 1 so term 0 rounds first, then accumulate terms 1, 2, 3.
                     for t, h in T.Parallel(tb, h_blk):
-                        layer_input_ub[t, h] = T.Cast(
-                            'bfloat16',
-                            sum(
-                                (
-                                    pre_ub[t, m] * T.Cast('float32', x_ub[t, m, h])
-                                    for m in (0, 2, 3)
-                                ),
-                                pre_ub[t, 1] * T.Cast('float32', x_ub[t, 1, h]),
-                            ),
-                        )
+                        acc = T.alloc_var(T.float32)
+                        acc = pre_ub[t, 0] * T.Cast('float32', x_ub[t, 0, h])
+                        for m in T.serial(1, mhc):
+                            acc = acc + pre_ub[t, m] * T.Cast('float32', x_ub[t, m, h])
+                        layer_input_ub[t, h] = T.Cast('bfloat16', acc)
 
                 T.copy(
                     layer_input_ub,
