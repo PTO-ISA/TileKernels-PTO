@@ -159,15 +159,8 @@ def mhc_pre_split_mixes_fwd_simd_mhc4_pto(
     with T.Kernel(num_vec_cores) as core_id:
         scale_ub = T.alloc_shared((8,), T.float32)
         base_ub = T.alloc_shared((mhc_mult3,), T.float32)
-        base_vec_ub = T.alloc_shared((3, _VEC), T.float32)
         T.copy(mhc_scale, scale_ub[:3])
         T.copy(mhc_base, base_ub)
-
-        with T.SimdVF(lanes=_VEC):
-            for lane in T.Parallel(_VEC):
-                base_vec_ub[0, lane] = base_ub[lane & 3]
-                base_vec_ub[1, lane] = base_ub[(lane & 3) + 4]
-                base_vec_ub[2, lane] = base_ub[(lane & 15) + 8]
 
         input_mixes_ub = T.alloc_shared((token_block_size, mhc_mult3), T.float32)
         pre_layer_mix_ub = T.alloc_shared((token_block_size, mhc_mult), T.float32)
@@ -190,10 +183,11 @@ def mhc_pre_split_mixes_fwd_simd_mhc4_pto(
 
             with T.SimdVF(lanes=_VEC):
                 for lane in T.Parallel(_VEC):
-                    # Hoist loop-invariant UB loads outside T.serial so they stay in
-                    # registers across all serial iterations instead of reloading UB.
+                    # Gather each packed bias vector once per tile and reuse it across iterations.
                     s0, s1, s2 = scale_ub[0], scale_ub[1], scale_ub[2]
-                    pre_b, post_b, comb_b = base_vec_ub[0, lane], base_vec_ub[1, lane], base_vec_ub[2, lane]
+                    pre_b = base_ub[lane & 3]
+                    post_b = base_ub[4 + (lane & 3)]
+                    comb_b = base_ub[8 + (lane & 15)]
 
                     for v in T.serial(num_pre_vecs):
                         pre_val = input_mixes_ub[v * 16 + (lane >> 2), lane & 3] * s0 + pre_b
