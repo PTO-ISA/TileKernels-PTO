@@ -16,18 +16,6 @@ def _from_f32(x, dtype):
     return x if dtype == T.float32 else T.cast(x, dtype)
 
 
-def _divmod_const(idx, divisor: int, max_idx: int):
-    if divisor == 1:
-        return idx, 0
-    if (divisor & (divisor - 1)) == 0:
-        shift = divisor.bit_length() - 1
-        return idx >> shift, idx & (divisor - 1)
-    shift = (max(max_idx, 1) * divisor).bit_length()
-    magic = (1 << shift) // divisor + 1
-    q = (idx * magic) >> shift
-    return q, idx - q * divisor
-
-
 @tilelang.jit(target='pto')
 def mhc_pre_split_mixes_fwd_pto(
     input_mixes,
@@ -56,32 +44,23 @@ def mhc_pre_split_mixes_fwd_pto(
     post_layer_mix: T.Tensor[(num_tokens, mhc_mult), dtype]
     comb_res_mix: T.Tensor[(num_tokens, mhc_mult2), dtype]
 
-    in_elems = token_block_size * mhc_mult3
-    pre_elems = token_block_size * mhc_mult
-    comb_elems = token_block_size * mhc_mult2
-
     with T.Kernel(num_vec_cores) as core_id:
         scale_ub = T.alloc_shared((16,), dtype)
         base_ub = T.alloc_shared((_align16(mhc_mult3),), dtype)
-        base_pre_rep_ub = T.alloc_shared((_align16(pre_elems),), T.float32)
-        base_post_rep_ub = T.alloc_shared((_align16(pre_elems),), T.float32)
-        base_comb_rep_ub = T.alloc_shared((_align16(comb_elems),), T.float32)
+        scale_f32_ub = T.alloc_shared((16,), T.float32)
+        base_f32_ub = T.alloc_shared((_align16(mhc_mult3),), T.float32)
         T.copy(mhc_scale, scale_ub[:3])
         T.copy(mhc_base, base_ub[:mhc_mult3])
-
         with T.SimdVF(lanes=_VEC):
-            for k in T.Parallel(pre_elems):
-                _, col = _divmod_const(k, mhc_mult, pre_elems)
-                base_pre_rep_ub[k] = _to_f32(base_ub[col], dtype)
-                base_post_rep_ub[k] = _to_f32(base_ub[mhc_mult + col], dtype)
-            for k in T.Parallel(comb_elems):
-                _, col = _divmod_const(k, mhc_mult2, comb_elems)
-                base_comb_rep_ub[k] = _to_f32(base_ub[2 * mhc_mult + col], dtype)
+            for i in T.Parallel(3):
+                scale_f32_ub[i] = _to_f32(scale_ub[i], dtype)
+            for j in T.Parallel(mhc_mult3):
+                base_f32_ub[j] = _to_f32(base_ub[j], dtype)
 
-        input_mixes_ub = T.alloc_shared((_align16(in_elems),), dtype)
-        pre_layer_mix_ub = T.alloc_shared((_align16(pre_elems),), dtype)
-        post_layer_mix_ub = T.alloc_shared((_align16(pre_elems),), dtype)
-        comb_res_mix_ub = T.alloc_shared((_align16(comb_elems),), dtype)
+        input_mixes_ub = T.alloc_shared((token_block_size, mhc_mult3), dtype)
+        pre_layer_mix_ub = T.alloc_shared((token_block_size, mhc_mult), dtype)
+        post_layer_mix_ub = T.alloc_shared((token_block_size, mhc_mult), dtype)
+        comb_res_mix_ub = T.alloc_shared((token_block_size, mhc_mult2), dtype)
         T.annotate_buffer_versions(
             {
                 input_mixes_ub: num_stages,
@@ -92,32 +71,25 @@ def mhc_pre_split_mixes_fwd_pto(
         )
 
         for pid in T.Persistent([T.ceildiv(num_tokens, token_block_size)], num_vec_cores, core_id, num_stages=num_stages):
-            row = pid * token_block_size
-            valid_rows = T.min(token_block_size, num_tokens - row)
-            T.copy(input_mixes[row : row + valid_rows, :], input_mixes_ub[: valid_rows * mhc_mult3])
+            T.copy(input_mixes[pid * token_block_size, 0], input_mixes_ub)
 
             with T.SimdVF(lanes=_VEC):
-                for k in T.Parallel(pre_elems):
-                    tok, col = _divmod_const(k, mhc_mult, pre_elems)
-                    pre_val = _to_f32(input_mixes_ub[tok * mhc_mult3 + col], dtype) * _to_f32(scale_ub[0], dtype) + base_pre_rep_ub[k]
-                    pre_layer_mix_ub[k] = _from_f32(1.0 / (T.exp(-pre_val) + 1.0) + mhc_pre_eps, dtype)
+                for i1, j in T.Parallel(token_block_size, mhc_mult):
+                    pre_val = _to_f32(input_mixes_ub[i1, j], dtype) * scale_f32_ub[0] + base_f32_ub[j]
+                    pre_layer_mix_ub[i1, j] = _from_f32(1.0 / (T.exp(-pre_val) + 1.0) + mhc_pre_eps, dtype)
 
-                    post_val = (
-                        _to_f32(input_mixes_ub[tok * mhc_mult3 + mhc_mult + col], dtype) * _to_f32(scale_ub[1], dtype) + base_post_rep_ub[k]
-                    )
-                    post_layer_mix_ub[k] = _from_f32((1.0 / (T.exp(-post_val) + 1.0)) * mhc_post_mult_value, dtype)
+                    post_val = _to_f32(input_mixes_ub[i1, j + mhc_mult], dtype) * scale_f32_ub[1] + base_f32_ub[j + mhc_mult]
+                    post_layer_mix_ub[i1, j] = _from_f32((1.0 / (T.exp(-post_val) + 1.0)) * mhc_post_mult_value, dtype)
 
-                for k in T.Parallel(comb_elems):
-                    tok, col = _divmod_const(k, mhc_mult2, comb_elems)
-                    comb_res_mix_ub[k] = _from_f32(
-                        _to_f32(input_mixes_ub[tok * mhc_mult3 + 2 * mhc_mult + col], dtype) * _to_f32(scale_ub[2], dtype)
-                        + base_comb_rep_ub[k],
+                for i1, j in T.Parallel(token_block_size, mhc_mult2):
+                    comb_res_mix_ub[i1, j] = _from_f32(
+                        _to_f32(input_mixes_ub[i1, j + mhc_mult * 2], dtype) * scale_f32_ub[2] + base_f32_ub[j + mhc_mult * 2],
                         dtype,
                     )
 
-            T.copy(pre_layer_mix_ub[: valid_rows * mhc_mult], pre_layer_mix[row : row + valid_rows, :])
-            T.copy(post_layer_mix_ub[: valid_rows * mhc_mult], post_layer_mix[row : row + valid_rows, :])
-            T.copy(comb_res_mix_ub[: valid_rows * mhc_mult2], comb_res_mix[row : row + valid_rows, :])
+            T.copy(pre_layer_mix_ub, pre_layer_mix[pid * token_block_size, 0])
+            T.copy(post_layer_mix_ub, post_layer_mix[pid * token_block_size, 0])
+            T.copy(comb_res_mix_ub, comb_res_mix[pid * token_block_size, 0])
 
 
 @tilelang.jit(target='pto')
@@ -221,7 +193,7 @@ def mhc_pre_split_mixes_bwd_pto(
     dtype: T.dtype,
     num_vec_cores: int,
 ):
-    """Generic SimdVF backward implementation for arbitrary mhc_mult / dtype."""
+    """Generic SimdVF backward implementation using 2D group reducers."""
     num_tokens = T.dynamic('num_tokens')
     mhc_mult = T.const('mhc_mult')
     mhc_mult2 = T.const('mhc_mult2')
@@ -238,112 +210,131 @@ def mhc_pre_split_mixes_bwd_pto(
     mhc_scale_grad_partial: T.Tensor[(num_vec_cores, 3), dtype]
     mhc_base_grad_partial: T.Tensor[(num_vec_cores, mhc_mult3), dtype]
 
-    in_elems = token_block_size * mhc_mult3
-    pre_elems = token_block_size * mhc_mult
-    comb_elems = token_block_size * mhc_mult2
-    pre_elems_pad = _align16(pre_elems)
-    comb_elems_pad = _align16(comb_elems)
-    mhc_mult3_pad = _align16(mhc_mult3)
-    num_stages = 2
-
     with T.Kernel(num_vec_cores) as pid:
-        meta_ub = T.alloc_shared((8,), T.int32)
         scale_ub = T.alloc_shared((16,), dtype)
-        base_ub = T.alloc_shared((mhc_mult3_pad,), dtype)
-        base_pre_rep_ub = T.alloc_shared((pre_elems_pad,), T.float32)
+        base_ub = T.alloc_shared((_align16(mhc_mult),), dtype)
 
-        input_mixes_ub = T.alloc_shared((_align16(in_elems),), dtype)
-        input_grad_ub = T.alloc_shared((_align16(in_elems),), dtype)
-        pre_grad_ub = T.alloc_shared((pre_elems_pad,), dtype)
-        post_grad_ub = T.alloc_shared((pre_elems_pad,), dtype)
-        post_mix_ub = T.alloc_shared((pre_elems_pad,), dtype)
-        comb_grad_ub = T.alloc_shared((comb_elems_pad,), dtype)
+        input_mixes_ub = T.alloc_shared((token_block_size, mhc_mult3), dtype)
+        input_mixes_grad_ub = T.alloc_shared((token_block_size, mhc_mult3), dtype)
+        pre_layer_mix_grad_ub = T.alloc_shared((token_block_size, mhc_mult), dtype)
+        post_layer_mix_grad_ub = T.alloc_shared((token_block_size, mhc_mult), dtype)
+        post_layer_mix_ub = T.alloc_shared((token_block_size, mhc_mult), dtype)
+        comb_res_mix_grad_ub = T.alloc_shared((token_block_size, mhc_mult2), dtype)
         T.annotate_buffer_versions(
             {
-                input_mixes_ub: num_stages,
-                input_grad_ub: num_stages,
-                pre_grad_ub: num_stages,
-                post_grad_ub: num_stages,
-                post_mix_ub: num_stages,
-                comb_grad_ub: num_stages,
+                input_mixes_ub: 2,
+                input_mixes_grad_ub: 2,
+                pre_layer_mix_grad_ub: 2,
+                post_layer_mix_grad_ub: 2,
+                post_layer_mix_ub: 2,
+                comb_res_mix_grad_ub: 2,
             }
         )
 
-        scale_acc_ub = T.alloc_shared((3, comb_elems_pad), T.float32)
-        base_acc_ub = T.alloc_shared((token_block_size, mhc_mult3_pad), T.float32)
-        scale_final_f32_ub = T.alloc_shared((16,), T.float32)
-        base_final_f32_ub = T.alloc_shared((mhc_mult3_pad,), T.float32)
+        scale_acc_ub = T.alloc_shared((16,), T.float32)
+        base_acc_ub = T.alloc_shared((_align16(mhc_mult3),), T.float32)
+        s0_tile_ub = T.alloc_shared((1,), T.float32)
+        s1_tile_ub = T.alloc_shared((1,), T.float32)
+        s2_tile_ub = T.alloc_shared((1,), T.float32)
+        b_pre_tile_ub = T.alloc_shared((mhc_mult,), T.float32)
+        b_post_tile_ub = T.alloc_shared((mhc_mult,), T.float32)
+        b_comb_tile_ub = T.alloc_shared((mhc_mult2,), T.float32)
         scale_final_ub = T.alloc_shared((16,), dtype)
-        base_final_ub = T.alloc_shared((mhc_mult3_pad,), dtype)
-        scale_final_view = T.Tensor((3,), T.float32, data=scale_final_f32_ub.data, scope='shared.dyn')
+        base_final_ub = T.alloc_shared((_align16(mhc_mult3),), dtype)
+        scale_f32_ub = T.alloc_shared((16,), T.float32)
+        base_f32_ub = T.alloc_shared((_align16(mhc_mult),), T.float32)
 
-        with T.SimtVF(threads=32):
-            for i in T.Parallel(8):
-                meta_ub[i] = num_tokens
         T.copy(mhc_scale, scale_ub[:3])
-        T.copy(mhc_base, base_ub[:mhc_mult3])
+        T.copy(mhc_base[:mhc_mult], base_ub[:mhc_mult])
 
         with T.SimdVF(lanes=_VEC):
             T.clear(scale_acc_ub)
             T.clear(base_acc_ub)
-            for k in T.Parallel(pre_elems):
-                _, col = _divmod_const(k, mhc_mult, pre_elems)
-                base_pre_rep_ub[k] = _to_f32(base_ub[col], dtype)
+            for i in T.Parallel(3):
+                scale_f32_ub[i] = _to_f32(scale_ub[i], dtype)
+            for j in T.Parallel(mhc_mult):
+                base_f32_ub[j] = _to_f32(base_ub[j], dtype)
 
-        for t in T.Persistent([T.ceildiv(num_tokens, token_block_size)], num_vec_cores, pid, group_size=1, num_stages=num_stages):
-            row = t * token_block_size
-            valid_rows = T.min(token_block_size, num_tokens - row)
-            T.copy(input_mixes[row : row + valid_rows, :], input_mixes_ub[: valid_rows * mhc_mult3])
-            T.copy(pre_layer_mix_grad[row : row + valid_rows, :], pre_grad_ub[: valid_rows * mhc_mult])
-            T.copy(post_layer_mix_grad[row : row + valid_rows, :], post_grad_ub[: valid_rows * mhc_mult])
-            T.copy(post_layer_mix[row : row + valid_rows, :], post_mix_ub[: valid_rows * mhc_mult])
-            T.copy(comb_res_mix_grad[row : row + valid_rows, :], comb_grad_ub[: valid_rows * mhc_mult2])
+        for t in T.Persistent([T.ceildiv(num_tokens, token_block_size)], num_vec_cores, pid, group_size=1, num_stages=2):
+            T.copy(input_mixes[t * token_block_size, 0], input_mixes_ub)
+            T.copy(pre_layer_mix_grad[t * token_block_size, 0], pre_layer_mix_grad_ub)
+            T.copy(post_layer_mix_grad[t * token_block_size, 0], post_layer_mix_grad_ub)
+            T.copy(post_layer_mix[t * token_block_size, 0], post_layer_mix_ub)
+            T.copy(comb_res_mix_grad[t * token_block_size, 0], comb_res_mix_grad_ub)
 
             with T.SimdVF(lanes=_VEC):
-                for k in T.Parallel(pre_elems):
-                    tok, col = _divmod_const(k, mhc_mult, pre_elems)
-                    is_valid = tok < (meta_ub[0] - t * token_block_size)
+                scale0_red = T.alloc_reducer((1,), T.float32, op='sum')
+                scale1_red = T.alloc_reducer((1,), T.float32, op='sum')
+                scale2_red = T.alloc_reducer((1,), T.float32, op='sum')
+                base_pre_red = T.alloc_reducer((mhc_mult,), T.float32, op='sum')
+                base_post_red = T.alloc_reducer((mhc_mult,), T.float32, op='sum')
+                base_comb_red = T.alloc_reducer((mhc_mult2,), T.float32, op='sum')
+                T.reducer_init(scale0_red)
+                T.reducer_init(scale1_red)
+                T.reducer_init(scale2_red)
+                T.reducer_init(base_pre_red)
+                T.reducer_init(base_post_red)
+                T.reducer_init(base_comb_red)
 
-                    raw_pre_inp = _to_f32(input_mixes_ub[tok * mhc_mult3 + col], dtype)
+                for j, i1 in T.Parallel(mhc_mult, token_block_size):
+                    is_valid = i1 < (num_tokens - t * token_block_size)
+                    raw_pre_inp = _to_f32(input_mixes_ub[i1, j], dtype)
+                    raw_pre_grad = _to_f32(pre_layer_mix_grad_ub[i1, j], dtype)
                     pre_inp = T.Select(is_valid, raw_pre_inp, 0.0)
-                    pre_act = 1.0 / (T.exp(0.0 - (pre_inp * _to_f32(scale_ub[0], dtype) + base_pre_rep_ub[k])) + 1.0)
-                    pre_g = T.Select(is_valid, _to_f32(pre_grad_ub[k], dtype) * pre_act * (1.0 - pre_act), 0.0)
-                    input_grad_ub[tok * mhc_mult3 + col] = _from_f32(pre_g * _to_f32(scale_ub[0], dtype), dtype)
-                    scale_acc_ub[0, k] = scale_acc_ub[0, k] + pre_g * pre_inp
-                    base_acc_ub[tok, col] = base_acc_ub[tok, col] + pre_g
+                    pre_act = 1.0 / (T.exp(0.0 - (pre_inp * scale_f32_ub[0] + base_f32_ub[j])) + 1.0)
+                    pre_g = T.Select(is_valid, raw_pre_grad * pre_act * (1.0 - pre_act), 0.0)
+                    input_mixes_grad_ub[i1, j] = _from_f32(pre_g * scale_f32_ub[0], dtype)
+                    T.reducer_update(scale0_red[0], pre_g * pre_inp)
+                    T.reducer_update(base_pre_red[j], pre_g)
 
-                    raw_post_inp = _to_f32(input_mixes_ub[tok * mhc_mult3 + mhc_mult + col], dtype)
+                    raw_post_inp = _to_f32(input_mixes_ub[i1, j + mhc_mult], dtype)
+                    raw_post_act = _to_f32(post_layer_mix_ub[i1, j], dtype)
+                    raw_post_grad = _to_f32(post_layer_mix_grad_ub[i1, j], dtype)
                     post_inp = T.Select(is_valid, raw_post_inp, 0.0)
-                    post_act = T.Select(is_valid, _to_f32(post_mix_ub[k], dtype), 0.0)
+                    post_act = T.Select(is_valid, raw_post_act, 0.0)
                     post_g = T.Select(
                         is_valid,
-                        _to_f32(post_grad_ub[k], dtype) * post_act * (1.0 - post_act * (1.0 / mhc_post_mult_value)),
+                        raw_post_grad * post_act * (1.0 - post_act * (1.0 / mhc_post_mult_value)),
                         0.0,
                     )
-                    input_grad_ub[tok * mhc_mult3 + mhc_mult + col] = _from_f32(post_g * _to_f32(scale_ub[1], dtype), dtype)
-                    scale_acc_ub[1, k] = scale_acc_ub[1, k] + post_g * post_inp
-                    base_acc_ub[tok, mhc_mult + col] = base_acc_ub[tok, mhc_mult + col] + post_g
+                    input_mixes_grad_ub[i1, j + mhc_mult] = _from_f32(post_g * scale_f32_ub[1], dtype)
+                    T.reducer_update(scale1_red[0], post_g * post_inp)
+                    T.reducer_update(base_post_red[j], post_g)
 
-                for k in T.Parallel(comb_elems):
-                    tok, col = _divmod_const(k, mhc_mult2, comb_elems)
-                    is_valid_c = tok < (meta_ub[0] - t * token_block_size)
-                    raw_comb_inp = _to_f32(input_mixes_ub[tok * mhc_mult3 + 2 * mhc_mult + col], dtype)
-                    comb_inp = T.Select(is_valid_c, raw_comb_inp, 0.0)
-                    comb_g = T.Select(is_valid_c, _to_f32(comb_grad_ub[k], dtype), 0.0)
-                    input_grad_ub[tok * mhc_mult3 + 2 * mhc_mult + col] = _from_f32(comb_g * _to_f32(scale_ub[2], dtype), dtype)
-                    scale_acc_ub[2, k] = scale_acc_ub[2, k] + comb_g * comb_inp
-                    base_acc_ub[tok, 2 * mhc_mult + col] = base_acc_ub[tok, 2 * mhc_mult + col] + comb_g
+                for j, i1 in T.Parallel(mhc_mult2, token_block_size):
+                    is_valid = i1 < (num_tokens - t * token_block_size)
+                    raw_comb_inp = _to_f32(input_mixes_ub[i1, j + mhc_mult * 2], dtype)
+                    raw_comb_grad = _to_f32(comb_res_mix_grad_ub[i1, j], dtype)
+                    comb_inp = T.Select(is_valid, raw_comb_inp, 0.0)
+                    comb_g = T.Select(is_valid, raw_comb_grad, 0.0)
+                    input_mixes_grad_ub[i1, j + mhc_mult * 2] = _from_f32(comb_g * scale_f32_ub[2], dtype)
+                    T.reducer_update(scale2_red[0], comb_g * comb_inp)
+                    T.reducer_update(base_comb_red[j], comb_g)
 
-            T.copy(input_grad_ub[: valid_rows * mhc_mult3], input_mixes_grad[row : row + valid_rows, :])
+                T.finalize_reducer(scale0_red, s0_tile_ub)
+                T.finalize_reducer(scale1_red, s1_tile_ub)
+                T.finalize_reducer(scale2_red, s2_tile_ub)
+                T.finalize_reducer(base_pre_red, b_pre_tile_ub)
+                T.finalize_reducer(base_post_red, b_post_tile_ub)
+                T.finalize_reducer(base_comb_red, b_comb_tile_ub)
+
+                for i in T.Parallel(1):
+                    scale_acc_ub[0] = scale_acc_ub[0] + s0_tile_ub[i]
+                    scale_acc_ub[1] = scale_acc_ub[1] + s1_tile_ub[i]
+                    scale_acc_ub[2] = scale_acc_ub[2] + s2_tile_ub[i]
+                for j in T.Parallel(mhc_mult):
+                    base_acc_ub[j] = base_acc_ub[j] + b_pre_tile_ub[j]
+                    base_acc_ub[j + mhc_mult] = base_acc_ub[j + mhc_mult] + b_post_tile_ub[j]
+                for j in T.Parallel(mhc_mult2):
+                    base_acc_ub[j + mhc_mult * 2] = base_acc_ub[j + mhc_mult * 2] + b_comb_tile_ub[j]
+
+            T.copy(input_mixes_grad_ub, input_mixes_grad[t * token_block_size, 0])
 
         with T.SimdVF(lanes=_VEC):
-            T.reduce_sum(scale_acc_ub, scale_final_view, dim=1)
-            T.reduce_sum(base_acc_ub, base_final_f32_ub, dim=0)
             for i in T.Parallel(3):
-                scale_final_ub[i] = _from_f32(scale_final_view[i], dtype)
+                scale_final_ub[i] = _from_f32(scale_acc_ub[i], dtype)
             for j in T.Parallel(mhc_mult3):
-                base_final_ub[j] = _from_f32(base_final_f32_ub[j], dtype)
-
+                base_final_ub[j] = _from_f32(base_acc_ub[j], dtype)
         T.copy(scale_final_ub[:3], mhc_scale_grad_partial[pid, :], l2_cache_ctrl='NORMAL_FV')
         T.copy(base_final_ub[:mhc_mult3], mhc_base_grad_partial[pid, :], l2_cache_ctrl='NORMAL_FV')
 
@@ -397,10 +388,8 @@ def mhc_pre_split_mixes_bwd_mhc4_pto(
     num_comb_vecs = token_block_size // 4
 
     with T.Kernel(num_vec_cores) as pid:
-        meta_ub = T.alloc_shared((8,), T.int32)
         scale_ub = T.alloc_shared((8,), T.float32)
-        base_ub = T.alloc_shared((mhc_mult3,), T.float32)
-        base_vec_ub = T.alloc_shared((1, _VEC), T.float32)
+        base_ub = T.alloc_shared((8,), T.float32)
         input_mixes_ub = T.alloc_shared((token_block_size, mhc_mult3), T.float32)
         input_mixes_grad_ub = T.alloc_shared((token_block_size, mhc_mult3), T.float32)
         pre_layer_mix_grad_ub = T.alloc_shared((token_block_size, mhc_mult), T.float32)
@@ -428,32 +417,27 @@ def mhc_pre_split_mixes_bwd_mhc4_pto(
         scale_out_view = T.Tensor((3,), T.float32, data=scale_grad_out_ub.data, scope='shared.dyn')
         base_acc_flat = T.Tensor((3 * _VEC,), T.float32, data=base_grad_acc_ub.data, scope='shared.dyn')
 
-        with T.SimtVF(threads=32):
-            for i in T.Parallel(8):
-                meta_ub[i] = num_tokens
         T.copy(mhc_scale, scale_ub[:3])
-        T.copy(mhc_base, base_ub)
+        T.copy(mhc_base[:mhc_mult], base_ub[:mhc_mult])
 
         with T.SimdVF(lanes=_VEC):
             T.clear(scale_grad_acc_ub)
             T.clear(base_grad_acc_ub)
-            for lane in T.Parallel(_VEC):
-                base_vec_ub[0, lane] = base_ub[lane & 3]
 
-        for t_blk in T.Persistent([T.ceildiv(num_tokens, token_block_size)], num_vec_cores, pid, group_size=1, num_stages=num_stages):
-            T.copy(input_mixes[t_blk * token_block_size, 0], input_mixes_ub)
-            T.copy(pre_layer_mix_grad[t_blk * token_block_size, 0], pre_layer_mix_grad_ub)
-            T.copy(post_layer_mix_grad[t_blk * token_block_size, 0], post_layer_mix_grad_ub)
-            T.copy(post_layer_mix[t_blk * token_block_size, 0], post_layer_mix_ub)
-            T.copy(comb_res_mix_grad[t_blk * token_block_size, 0], comb_res_mix_grad_ub)
+        for t in T.Persistent([T.ceildiv(num_tokens, token_block_size)], num_vec_cores, pid, group_size=1, num_stages=num_stages):
+            T.copy(input_mixes[t * token_block_size, 0], input_mixes_ub)
+            T.copy(pre_layer_mix_grad[t * token_block_size, 0], pre_layer_mix_grad_ub)
+            T.copy(post_layer_mix_grad[t * token_block_size, 0], post_layer_mix_grad_ub)
+            T.copy(post_layer_mix[t * token_block_size, 0], post_layer_mix_ub)
+            T.copy(comb_res_mix_grad[t * token_block_size, 0], comb_res_mix_grad_ub)
 
             with T.SimdVF(lanes=_VEC):
                 for lane in T.Parallel(_VEC):
                     # Hoist loop-invariant UB loads outside T.serial so ptoas does not
                     # emit VST_LD barriers after vscatter on every serial iteration.
-                    valid_tokens = meta_ub[0] - t_blk * token_block_size
+                    valid_tokens = num_tokens - t * token_block_size
                     s0, s1, s2 = scale_ub[0], scale_ub[1], scale_ub[2]
-                    pre_b = base_vec_ub[0, lane]
+                    pre_b = base_ub[lane & 3]
 
                     sc0 = T.alloc_var(T.float32, init=scale_grad_acc_ub[0, lane])
                     sc1 = T.alloc_var(T.float32, init=scale_grad_acc_ub[1, lane])
@@ -503,7 +487,7 @@ def mhc_pre_split_mixes_bwd_mhc4_pto(
                     base_grad_acc_ub[1, lane] = bs1
                     base_grad_acc_ub[2, lane] = bs2
 
-            T.copy(input_mixes_grad_ub, input_mixes_grad[t_blk * token_block_size, 0])
+            T.copy(input_mixes_grad_ub, input_mixes_grad[t * token_block_size, 0])
 
         with T.SimdVF(lanes=_VEC):
             T.reduce_sum(scale_grad_acc_ub, scale_out_view, dim=1)
